@@ -2,8 +2,9 @@
 
 use crate::actions::Action;
 use crate::background::Message;
+use crate::i18n::{t, tf, tl, tlf};
 use crate::theme::*;
-use crate::widgets::{card, field_label, muted, switch_row};
+use crate::widgets::{card, field_label, muted, paragraph, switch_row};
 use crate::{thumbs, App};
 use bsm_core::content::{Item, Kind};
 use bsm_core::saves::Save;
@@ -40,11 +41,11 @@ enum RotationEdit {
 
 impl App {
     pub(crate) fn host_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        card(ui, "Map", |ui| self.map_card(ui, ctx));
-        card(ui, "Server", |ui| self.server_card(ui));
-        card(ui, "Map rotation", |ui| self.rotation_card(ui));
-        card(ui, "Saved games", |ui| self.saves_card(ui, actions));
-        card(ui, "Presets", |ui| self.presets_card(ui, actions));
+        card(ui, &t("Map"), |ui| self.map_card(ui, ctx));
+        card(ui, &t("Server"), |ui| self.server_card(ui));
+        card(ui, &t("Map rotation"), |ui| self.rotation_card(ui));
+        card(ui, &t("Saved games"), |ui| self.saves_card(ui, actions));
+        card(ui, &t("Presets"), |ui| self.presets_card(ui, actions));
     }
 
     fn map_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -56,14 +57,14 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(430.0);
 
-                field_label(ui, "Map");
+                field_label(ui, &t("Map"));
                 let rotating = !self.settings.rotation.is_empty();
                 if rotating {
-                    muted(ui, "A rotation is set below. The server starts on its first map.");
+                    muted(ui, &tl("A rotation is set below. The server starts on its first map."));
                 }
                 let shown = match &current {
                     Some(map) => map.title.clone(),
-                    None => format!("{} (not installed)", self.settings.map),
+                    None => tf("{} (not installed)", &[&self.settings.map]),
                 };
                 ui.add_enabled_ui(!rotating, |ui| {
                     egui::ComboBox::from_id_salt("map")
@@ -73,7 +74,7 @@ impl App {
                         .show_ui(ui, |ui| {
                             for map in &maps {
                                 let label = match map.kind {
-                                    Kind::WorkshopMap => format!("{}   (workshop)", map.title),
+                                    Kind::WorkshopMap => tf("{}   (workshop)", &[&map.title]),
                                     _ => map.title.clone(),
                                 };
                                 ui.selectable_value(&mut self.settings.map, map.name.clone(), label);
@@ -82,30 +83,30 @@ impl App {
                 });
                 if maps.is_empty() && self.discovered {
                     let text = "No Zombies maps found. Is Black Ops III with Zombies installed?";
-                    ui.label(RichText::new(text).color(WARN));
+                    paragraph(ui, &tl(text), 14.0, WARN);
                 }
 
                 ui.add_space(4.0);
-                field_label(ui, "Mod");
+                field_label(ui, &t("Mod"));
                 let shown = if self.settings.mod_id.is_empty() {
-                    "No mod".to_string()
+                    t("No mod")
                 } else {
                     match mods.iter().find(|m| m.id == self.settings.mod_id) {
                         Some(m) => m.title.clone(),
-                        None => format!("{} (not installed)", self.settings.mod_id),
+                        None => tf("{} (not installed)", &[&self.settings.mod_id]),
                     }
                 };
                 egui::ComboBox::from_id_salt("mod").width(410.0).height(360.0).selected_text(shown).show_ui(
                     ui,
                     |ui| {
-                        ui.selectable_value(&mut self.settings.mod_id, String::new(), "No mod");
+                        ui.selectable_value(&mut self.settings.mod_id, String::new(), t("No mod"));
                         for m in &mods {
                             ui.selectable_value(&mut self.settings.mod_id, m.id.clone(), m.title.clone());
                         }
                     },
                 );
                 ui.add_space(2.0);
-                muted(ui, WORKSHOP_HINT);
+                muted(ui, &tl(WORKSHOP_HINT));
             });
 
             ui.add_space(8.0);
@@ -156,36 +157,39 @@ impl App {
 
     fn server_card(&mut self, ui: &mut egui::Ui) {
         egui::Grid::new("server").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
-            ui.label("Name");
+            ui.label(t("Name"));
             ui.add(egui::TextEdit::singleline(&mut self.settings.server_name).desired_width(360.0));
             ui.end_row();
 
-            ui.label("Password");
+            ui.label(t("Password"));
             let password = egui::TextEdit::singleline(&mut self.settings.password)
                 .desired_width(220.0)
-                .hint_text("none: anyone can join");
+                .hint_text(t("none: anyone can join"));
             ui.add(password);
             ui.end_row();
 
-            ui.label("Players");
+            ui.label(t("Players"));
             ui.add(egui::Slider::new(&mut self.settings.max_players, 1..=8));
             ui.end_row();
 
-            ui.label("UDP port");
+            ui.label(t("UDP port"));
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut self.settings.port).range(1024..=65535).speed(1));
-                muted(ui, "Change it only if 27017 is taken. The game on this PC uses the next free port.");
+                muted(
+                    ui,
+                    &tl("Change it only if 27017 is taken. The game on this PC uses the next free port."),
+                );
             });
             ui.end_row();
         });
     }
 
     fn rotation_card(&mut self, ui: &mut egui::Ui) {
-        muted(ui, ROTATION_HINT);
+        muted(ui, &tl(ROTATION_HINT));
         let maps = self.discovery.maps.clone();
         let title_of = |name: &str| match maps.iter().find(|m| m.name == name) {
             Some(m) => m.title.clone(),
-            None => format!("{name} (not installed)"),
+            None => tf("{} (not installed)", &[name]),
         };
 
         let mut edit = None;
@@ -194,13 +198,13 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{}.", i + 1)).color(MUTED));
                 ui.add_sized([300.0, 24.0], egui::Label::new(title_of(name)).truncate());
-                if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
+                if ui.add_enabled(i > 0, egui::Button::new(t("Up"))).clicked() {
                     edit = Some(RotationEdit::Up(i));
                 }
-                if ui.add_enabled(i + 1 < count, egui::Button::new("Down")).clicked() {
+                if ui.add_enabled(i + 1 < count, egui::Button::new(t("Down"))).clicked() {
                     edit = Some(RotationEdit::Down(i));
                 }
-                if ui.button("Remove").clicked() {
+                if ui.button(t("Remove")).clicked() {
                     edit = Some(RotationEdit::Remove(i));
                 }
             });
@@ -232,14 +236,14 @@ impl App {
                         ui.selectable_value(&mut self.rotation_pick, m.name.clone(), m.title.clone());
                     }
                 });
-            if ui.button("Add to rotation").clicked() && !self.rotation_pick.is_empty() {
+            if ui.button(t("Add to rotation")).clicked() && !self.rotation_pick.is_empty() {
                 // The first map added joins the map already chosen above.
                 if self.settings.rotation.is_empty() && self.rotation_pick != self.settings.map {
                     self.settings.rotation.push(self.settings.map.clone());
                 }
                 self.settings.rotation.push(self.rotation_pick.clone());
             }
-            if !self.settings.rotation.is_empty() && ui.button("Clear").clicked() {
+            if !self.settings.rotation.is_empty() && ui.button(t("Clear")).clicked() {
                 self.settings.rotation.clear();
             }
         });
@@ -247,32 +251,36 @@ impl App {
         let is_workshop = |name: &String| maps.iter().any(|m| &m.name == name && m.kind == Kind::WorkshopMap);
         let workshop_maps = self.settings.rotation.iter().filter(|n| is_workshop(n)).count();
         if workshop_maps > 1 {
-            ui.label(RichText::new(SEVERAL_WORKSHOP_MAPS).color(WARN).size(13.5));
+            paragraph(ui, &tl(SEVERAL_WORKSHOP_MAPS), 13.5, WARN);
         }
         if self.settings.rotation.len() > 1 && workshop_maps > 0 {
-            muted(ui, TOOL_ROTATES_HINT);
+            muted(ui, &tl(TOOL_ROTATES_HINT));
         }
     }
 
     fn saves_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        muted(ui, SAVES_HINT);
+        muted(ui, &tl(SAVES_HINT));
+        let every = match self.settings.autosave_every {
+            0 | 1 => t("Autosave every round"),
+            n => tf("Autosave every {} rounds", &[&n.to_string()]),
+        };
         switch_row(
             ui,
             &mut self.settings.autosave,
-            "Autosave every round",
-            "Saves to the slot \"auto\". Applies at the next server start.",
+            &every,
+            &tl("Saves to the slot \"auto\". Applies at the next server start. More save options: In-game page."),
         );
         if !self.settings.continue_save.is_empty() {
             ui.horizontal(|ui| {
-                let text = format!("Next start continues from slot {}.", self.settings.continue_save);
+                let text = tf("Next start continues from slot {}.", &[&self.settings.continue_save]);
                 ui.label(RichText::new(text).color(GOOD));
-                if ui.small_button("New game instead").clicked() {
+                if ui.small_button(t("New game instead")).clicked() {
                     self.settings.continue_save.clear();
                 }
             });
         }
         if self.saves.is_empty() {
-            muted(ui, "No saved games yet.");
+            muted(ui, &tl("No saved games yet."));
         }
         for save in self.saves.clone() {
             self.save_row(ui, &save, actions);
@@ -290,21 +298,21 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let slot = match save.slot.as_str() {
-                        "auto" => "Autosave".to_string(),
-                        number => format!("Slot {number}"),
+                        "auto" => t("Autosave"),
+                        number => tf("Slot {}", &[number]),
                     };
                     ui.label(RichText::new(slot).strong().color(ACCENT));
-                    ui.label(RichText::new(format!("Round {}", save.round)).size(17.0).strong());
+                    ui.label(RichText::new(tf("Round {}", &[&save.round.to_string()])).size(17.0).strong());
                     ui.label(map_title);
                     if save.power {
-                        muted(ui, "power on");
+                        muted(ui, &tl("power on"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Delete").clicked() {
+                        if ui.small_button(t("Delete")).clicked() {
                             actions.push(Action::DeleteSave(save.slot.clone()));
                         }
                         let chosen = self.settings.continue_save == save.slot;
-                        let label = if chosen { "Chosen" } else { "Continue" };
+                        let label = if chosen { t("Chosen") } else { t("Continue") };
                         if ui.add_enabled(!chosen, egui::Button::new(label)).clicked() {
                             actions.push(Action::ContinueSave(save.slot.clone()));
                         }
@@ -312,10 +320,10 @@ impl App {
                     });
                 });
                 for p in &save.players {
-                    let weapons = p.weapons.len();
-                    let line = format!(
-                        "{}   {} points   {weapons} weapon(s)   {} perk(s)",
-                        p.name, p.points, p.perks
+                    let weapons = p.weapons.len().to_string();
+                    let line = tlf(
+                        "{}   {} points   {} weapon(s)   {} perk(s)",
+                        &[&p.name, &p.points.to_string(), &weapons, &p.perks.to_string()],
                     );
                     muted(ui, &line);
                 }
@@ -323,32 +331,30 @@ impl App {
     }
 
     fn presets_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        muted(ui, "A preset remembers the map, the mod and the cheat switches.");
+        muted(ui, &tl("A preset remembers the map, the mod and the cheat switches."));
         ui.horizontal(|ui| {
             let names: Vec<String> = self.settings.presets.keys().cloned().collect();
-            let shown = if self.preset_pick.is_empty() { "Choose a preset" } else { &self.preset_pick };
-            egui::ComboBox::from_id_salt("preset").width(240.0).selected_text(shown.to_string()).show_ui(
-                ui,
-                |ui| {
-                    for name in &names {
-                        ui.selectable_value(&mut self.preset_pick, name.clone(), name);
-                    }
-                },
-            );
+            let shown =
+                if self.preset_pick.is_empty() { t("Choose a preset") } else { self.preset_pick.clone() };
+            egui::ComboBox::from_id_salt("preset").width(240.0).selected_text(shown).show_ui(ui, |ui| {
+                for name in &names {
+                    ui.selectable_value(&mut self.preset_pick, name.clone(), name);
+                }
+            });
             let picked = self.settings.presets.contains_key(&self.preset_pick);
-            if ui.add_enabled(picked, egui::Button::new("Load")).clicked() {
+            if ui.add_enabled(picked, egui::Button::new(t("Load"))).clicked() {
                 actions.push(Action::LoadPreset(self.preset_pick.clone()));
             }
-            if ui.add_enabled(picked, egui::Button::new("Delete")).clicked() {
+            if ui.add_enabled(picked, egui::Button::new(t("Delete"))).clicked() {
                 actions.push(Action::DeletePreset(self.preset_pick.clone()));
             }
         });
         ui.horizontal(|ui| {
             let name = egui::TextEdit::singleline(&mut self.preset_name)
                 .desired_width(240.0)
-                .hint_text("Name for the current choices");
+                .hint_text(t("Name for the current choices"));
             ui.add(name);
-            if ui.button("Save as preset").clicked() {
+            if ui.button(t("Save as preset")).clicked() {
                 actions.push(Action::SavePreset);
             }
         });

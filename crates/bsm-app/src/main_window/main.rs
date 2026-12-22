@@ -16,6 +16,7 @@
 
 mod actions;
 mod background;
+mod i18n;
 mod overlay;
 mod pages;
 mod shell;
@@ -26,6 +27,7 @@ mod widgets;
 use actions::Action;
 use background::Message;
 use bsm_core::content::Item;
+use bsm_core::live::LiveStatus;
 use bsm_core::netcheck::Level;
 use bsm_core::saves::Save;
 use bsm_core::scores::{self, Game};
@@ -47,6 +49,8 @@ const ICON_PNG: &[u8] = include_bytes!("../../../../assets/branding/icon.png");
 enum Tab {
     Host,
     Cheats,
+    Graphics,
+    InGame,
     Friends,
     Setup,
     Scores,
@@ -63,6 +67,8 @@ struct Discovery {
     game_dir: Option<PathBuf>,
     /// Server files, client and Zombies files are in place.
     ready: bool,
+    /// Version of the `boiii.exe` in the server folder, if it says.
+    server_boiii: Option<bsm_core::boiii::Version>,
 }
 
 impl Discovery {
@@ -129,6 +135,14 @@ struct App {
     saves: Vec<Save>,
     /// Actions named on the command line (`--do start`), carried out once the window is ready.
     queued: Vec<String>,
+    /// What the in-game script last reported (live actions), if anything.
+    live: Option<LiveStatus>,
+    /// The "Send to all players" box.
+    live_text: String,
+    /// Slot for "Save now".
+    live_slot: String,
+    /// A live command was sent and its answer is not back yet.
+    live_pending: bool,
 }
 
 impl App {
@@ -141,6 +155,8 @@ impl App {
         // BSM_START_TAB opens a given page first (used for screenshots and support).
         let tab = match std::env::var("BSM_START_TAB").unwrap_or_default().to_lowercase().as_str() {
             "cheats" => Tab::Cheats,
+            "graphics" => Tab::Graphics,
+            "ingame" => Tab::InGame,
             "friends" => Tab::Friends,
             "setup" => Tab::Setup,
             "scores" => Tab::Scores,
@@ -174,6 +190,10 @@ impl App {
                 let args: Vec<String> = std::env::args().collect();
                 args.windows(2).filter(|w| w[0] == "--do").map(|w| w[1].to_lowercase()).collect()
             },
+            live: None,
+            live_text: String::new(),
+            live_slot: "1".into(),
+            live_pending: false,
         };
         app.start_status_poller(cc.egui_ctx.clone());
         app.refresh(&cc.egui_ctx);
@@ -250,6 +270,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        i18n::set_language(&self.settings.language);
         self.handle_messages(ctx);
         let mut actions = Vec::new();
 
@@ -263,6 +284,8 @@ impl eframe::App for App {
                         match self.tab {
                             Tab::Host => self.host_page(ui, ctx, &mut actions),
                             Tab::Cheats => self.cheats_page(ui, &mut actions),
+                            Tab::Graphics => self.graphics_page(ui, &mut actions),
+                            Tab::InGame => self.ingame_page(ui, &mut actions),
                             Tab::Friends => self.friends_page(ui, &mut actions),
                             Tab::Setup => self.setup_page(ui, &mut actions),
                             Tab::Scores => self.scores_page(ui),

@@ -37,6 +37,8 @@ pub fn next_map(env: &Env, log: &dyn Fn(&str)) -> Result<bool> {
     }
     let count = 1 + sel.more.len();
     set_rotation_index(env, (rotation_index(env) + 1) % count)?;
+    // The game is over, so only the countdown applies, not the save.
+    crate::live::before_stop(&env.settings, &env.server_dir, true, log);
     stop(env, log)?;
     start(env, log)?;
     Ok(true)

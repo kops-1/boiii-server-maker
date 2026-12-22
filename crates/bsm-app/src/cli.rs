@@ -16,7 +16,10 @@ Boiii Server Maker - command line
   bsm play                   Start the game on this PC (on its own port) and show the
                              command that joins your server
   bsm favorite               Add this server to the Favorites list of the game on this PC
-  bsm stop                   Stop the server
+  bsm stop [--now]           Stop the server (with the countdown and save-before-stop
+                             you set; --now stops at once)
+  bsm say \"text\"             Show a message to every player (needs --live on)
+  bsm save SLOT              Save the game now to slot 1, 2 or 3 (needs --live on)
   bsm maps                   List the maps this PC can host (official and workshop)
   bsm mods                   List the workshop mods found on this PC
   bsm next                   Rotation with workshop maps: restart on the next map
@@ -38,7 +41,40 @@ Options (saved for next time):
   --rotation A,B,C   Maps played one after another (none = stay on --map)
   --scoreboard on|off  Record finished games (see: bsm scores)
   --autosave on|off  Save the game at the start of every round (slot auto)
+  --autosave-every N  Autosave every N rounds, 1-50 (with --autosave on)
+  --save-announce on|off  Tell everyone in the game when it is saved
+  --save-who all|menu  Who may save and load from the game chat: all players, or
+                     only the names of --menu-players
+  --chat-saves on|off  Players type !save 1 / !load 1 in the game chat
   --continue SLOT    (start) Continue from saved game 1, 2, 3 or auto
+  --fog-off on|off   Turn the fog off for every player (BOIII 3.1 or newer on the
+                     server and on each player's PC)
+  --map-look NAME    Colour grade where the map has it: bw, negative, flare,
+                     turned, or none
+  --black-white on|off  The same as --map-look bw / none
+  --dof-off on|off   No blur when aiming down sights (BOIII 3.1 or newer on the
+                     server and on each player's PC)
+  --hud-zombies on|off  Show the zombies left in the round
+  --hud-health on|off  Show each player's own health
+  --hud-timers on|off  Show the round time and the game time
+  --hud-round on|off  Show a round number banner when a round starts
+  --feed-joins on|off  Feed line when players join or leave
+  --feed-downs on|off  Feed line when players go down, are revived or bleed out
+  --feed-powerups on|off  Feed line when a power-up drops
+  --hud-style NAME   Look of the in-game info and messages: classic, blood,
+                     neon, gold, toxic or ghost
+  --hud-position left|right  Where the on-screen info sits
+  --hud-size small|normal|large  Text size of the on-screen info
+  --hud-title TEXT   Line above the on-screen info, up to 32 characters
+                     (\"none\" = no title)
+  --welcome TEXT     Message for each player when they first spawn (\"none\" = off)
+  --messages \"A|B|C\" Messages shown to everyone one after another, at most 6
+                     (\"none\" = off)
+  --messages-every N Minutes between two messages, 1-120
+  --live on|off      Let this tool send commands to the running game (say, save,
+                     countdown); needed by bsm say and bsm save
+  --countdown N      Seconds of \"restarting in N\" before bsm stop, 0-120 (0 = none)
+  --save-on-stop on|off  Save the game (slot auto) before bsm stop
   --menu on|off      In-game mod menu (hold AIM and press MELEE)
   --menu-players L   Names allowed to open the menu, comma separated; \"all\" = everyone
   --god on|off       God mode for every player
@@ -50,6 +86,7 @@ Options (saved for next time):
   --no-download      Do not download boiii.exe if it is missing
   --repair           (setup) Compare every game file with its source and replace
                      damaged ones, for example after a power cut
+  --now              (stop) Stop at once, without countdown or save
 ";
 
 struct Args {
@@ -60,6 +97,18 @@ struct Args {
     no_download: bool,
     repair: bool,
     install_client: bool,
+    now: bool,
+    /// `--port` was given: use it even when a VPN forwards another port.
+    port_given: bool,
+}
+
+/// A whole number from `min` to `max` for an option.
+fn number(name: &str, v: &str, min: u32, max: u32) -> Result<u32, String> {
+    v.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .ok_or_else(|| format!("{name} must be a number from {min} to {max}"))
 }
 
 fn parse(settings: &mut Settings) -> Result<Args, String> {
@@ -73,6 +122,8 @@ fn parse(settings: &mut Settings) -> Result<Args, String> {
         no_download: false,
         repair: false,
         install_client: false,
+        now: false,
+        port_given: false,
     };
     while let Some(arg) = it.next() {
         // A value that looks like another option means the real value went missing
@@ -86,6 +137,7 @@ fn parse(settings: &mut Settings) -> Result<Args, String> {
         };
         match arg.as_str() {
             "--port" => {
+                a.port_given = true;
                 settings.port = value("--port")?
                     .parse()
                     .ok()
@@ -140,6 +192,109 @@ fn parse(settings: &mut Settings) -> Result<Args, String> {
                 settings.start_points =
                     value("--start-points")?.parse().map_err(|_| "--start-points needs a number")?
             }
+            "--autosave-every" => {
+                settings.autosave_every = number(
+                    "--autosave-every",
+                    &value("--autosave-every")?,
+                    1,
+                    bsm_core::settings::MAX_AUTOSAVE_EVERY,
+                )?
+            }
+            "--save-announce" => {
+                settings.save_announce = on_off("--save-announce", &value("--save-announce")?)?
+            }
+            "--save-who" => {
+                settings.save_menu_players_only = match value("--save-who")?.to_lowercase().as_str() {
+                    "all" => false,
+                    "menu" => true,
+                    _ => return Err("--save-who takes all or menu".into()),
+                }
+            }
+            "--chat-saves" => settings.chat_saves = on_off("--chat-saves", &value("--chat-saves")?)?,
+            "--fog-off" => settings.fog_off = on_off("--fog-off", &value("--fog-off")?)?,
+            "--black-white" => {
+                let on = on_off("--black-white", &value("--black-white")?)?;
+                settings.map_look = if on { "bw".into() } else { String::new() };
+            }
+            "--map-look" => {
+                let v = value("--map-look")?.to_lowercase();
+                settings.map_look = if v == "none" {
+                    String::new()
+                } else if bsm_core::visuals::look(&v).is_some() {
+                    v
+                } else {
+                    let names: Vec<&str> = bsm_core::visuals::LOOKS.iter().map(|l| l.name).collect();
+                    return Err(format!("--map-look takes one of: {}, none", names.join(", ")));
+                };
+            }
+            "--dof-off" => settings.dof_off = on_off("--dof-off", &value("--dof-off")?)?,
+            "--hud-zombies" => settings.hud_zombies = on_off("--hud-zombies", &value("--hud-zombies")?)?,
+            "--hud-health" => settings.hud_health = on_off("--hud-health", &value("--hud-health")?)?,
+            "--hud-timers" => settings.hud_timers = on_off("--hud-timers", &value("--hud-timers")?)?,
+            "--hud-round" => settings.hud_round = on_off("--hud-round", &value("--hud-round")?)?,
+            "--feed-joins" => settings.feed_joins = on_off("--feed-joins", &value("--feed-joins")?)?,
+            "--feed-downs" => settings.feed_downs = on_off("--feed-downs", &value("--feed-downs")?)?,
+            "--feed-powerups" => {
+                settings.feed_powerups = on_off("--feed-powerups", &value("--feed-powerups")?)?
+            }
+            "--hud-style" => {
+                let v = value("--hud-style")?.to_lowercase();
+                if !bsm_core::hud_style::valid_style(&v) {
+                    let names: Vec<&str> = bsm_core::hud_style::STYLES.iter().map(|s| s.name).collect();
+                    return Err(format!("--hud-style takes one of: {}", names.join(", ")));
+                }
+                settings.hud_style = v;
+            }
+            "--hud-position" => {
+                let v = value("--hud-position")?.to_lowercase();
+                if !bsm_core::hud_style::valid_position(&v) {
+                    return Err("--hud-position takes left or right".into());
+                }
+                settings.hud_position = v;
+            }
+            "--hud-size" => {
+                let v = value("--hud-size")?.to_lowercase();
+                if !bsm_core::hud_style::valid_size(&v) {
+                    return Err("--hud-size takes small, normal or large".into());
+                }
+                settings.hud_size = v;
+            }
+            "--hud-title" => {
+                let v = value("--hud-title")?;
+                settings.hud_title = if v.eq_ignore_ascii_case("none") { String::new() } else { v };
+            }
+            "--welcome" => {
+                let v = value("--welcome")?;
+                if v.trim().is_empty() || v.eq_ignore_ascii_case("none") {
+                    settings.welcome_on = false;
+                } else {
+                    settings.welcome_text = v;
+                    settings.welcome_on = true;
+                }
+            }
+            "--messages" => {
+                let v = value("--messages")?;
+                if v.trim().is_empty() || v.eq_ignore_ascii_case("none") {
+                    settings.messages_on = false;
+                } else {
+                    settings.messages = v.split('|').map(|m| m.trim().to_string()).collect();
+                    settings.messages_on = true;
+                }
+            }
+            "--messages-every" => {
+                settings.messages_minutes = number(
+                    "--messages-every",
+                    &value("--messages-every")?,
+                    1,
+                    bsm_core::settings::MAX_MESSAGE_MINUTES,
+                )?
+            }
+            "--live" => settings.live = on_off("--live", &value("--live")?)?,
+            "--countdown" => {
+                settings.stop_countdown =
+                    number("--countdown", &value("--countdown")?, 0, bsm_core::settings::MAX_STOP_COUNTDOWN)?
+            }
+            "--save-on-stop" => settings.save_on_stop = on_off("--save-on-stop", &value("--save-on-stop")?)?,
             "--server-dir" => {
                 let v = value("--server-dir")?;
                 settings.server_dir = (v != "auto").then(|| PathBuf::from(v));
@@ -152,6 +307,7 @@ fn parse(settings: &mut Settings) -> Result<Args, String> {
             "--steam-user" => a.steam_user = Some(value("--steam-user")?),
             "--no-download" => a.no_download = true,
             "--repair" => a.repair = true,
+            "--now" => a.now = true,
             "--install-client" => a.install_client = true,
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             other => a.positional.push(other.to_string()),
@@ -184,7 +340,40 @@ fn print_status(env: &Env) -> State {
             println!("Output: {}", l.display());
         }
     }
+    if st.state != State::Stopped {
+        if let Some(l) = bsm_core::live::status(&env.server_dir).filter(|l| l.fresh()) {
+            println!("In-game script: map {}, round {}, {} player(s)", l.map, l.round, l.players);
+        }
+    }
+    println!("BOIII in server folder: {}", server::server_boiii_text(env));
     st.state
+}
+
+/// Sends `command` to the in-game script and reports the outcome; the exit code.
+fn send_live(env: &Env, command: bsm_core::live::Command) -> Result<i32, Error> {
+    use bsm_core::live;
+    if !env.settings.live {
+        println!("Live actions are off. Turn them on with: bsm start --live on (then restart the server).");
+        return Ok(3);
+    }
+    if !live::script_running(&env.server_dir) {
+        println!("The in-game script is not running. Start the server first (bsm start --live on).");
+        return Ok(3);
+    }
+    match live::send_and_wait(&env.server_dir, command)? {
+        Some(true) => {
+            println!("Delivered.");
+            Ok(0)
+        }
+        Some(false) => {
+            println!("The game reported a problem.");
+            Ok(3)
+        }
+        None => {
+            println!("Not delivered: is the server running with Live actions on?");
+            Ok(3)
+        }
+    }
 }
 
 fn run() -> Result<i32, Error> {
@@ -192,6 +381,9 @@ fn run() -> Result<i32, Error> {
     let mut settings = Settings::load(&data);
     let args = parse(&mut settings).map_err(Error::other)?;
     settings.sanitize();
+    if matches!(args.command.as_str(), "setup" | "start") && !args.port_given {
+        bsm_core::vpn::apply_forwarded_port(&mut settings, &log);
+    }
 
     match args.command.as_str() {
         "help" | "--help" | "-h" | "/?" => {
@@ -266,8 +458,28 @@ fn run() -> Result<i32, Error> {
         }
         "stop" => {
             let env = Env::discover(settings);
-            server::stop(&env, &log)?;
+            if args.now {
+                server::stop(&env, &log)?;
+            } else {
+                server::stop_for_players(&env, &log)?;
+            }
             Ok(0)
+        }
+        "say" => {
+            let text = args.positional.join(" ");
+            if text.trim().is_empty() {
+                return Err(Error::other("usage: bsm say \"text\""));
+            }
+            let env = Env::discover(settings);
+            send_live(&env, bsm_core::live::Command::Say(text))
+        }
+        "save" => {
+            let slot = match args.positional.as_slice() {
+                [s] if matches!(s.as_str(), "1" | "2" | "3") => s.clone(),
+                _ => return Err(Error::other("usage: bsm save SLOT   (SLOT is 1, 2 or 3)")),
+            };
+            let env = Env::discover(settings);
+            send_live(&env, bsm_core::live::Command::Save(slot))
         }
         "favorite" => {
             let env = Env::discover(settings);

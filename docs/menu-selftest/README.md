@@ -6,8 +6,9 @@ How it works: `selftest-tail.gsc` is appended to a copy of the menu script and p
 
 | File | Purpose |
 | --- | --- |
-| `selftest-tail.gsc` | The harness. `bsm_selftest 1` = full run, `2` = idle bot, `3` = quick weapon run, `4` = run the actions in `bsm_t_list` when `bsm_t_go` is set to 1. |
-| `run-selftest.ps1` | Sets up a map/mod, starts the server, waits for `finished`, prints the results. |
+| `selftest-tail.gsc` | The harness. `bsm_selftest 1` = full run, `2` = idle bot, `3` = quick weapon run, `4` = run the actions in `bsm_t_list` when `bsm_t_go` is set to 1, `5` = the In-game options (saves, chat commands, live commands, countdown). |
+| `selftest-hud-tail.gsc` | Appended to a copy of `servermaker_hud.gsc` for mode 5: runs the HUD script's functions once the bot has spawned. |
+| `run-selftest.ps1` | Sets up a map/mod, starts the server, waits for `finished`, prints the results. `-InGame` does the following: <ol><li>Switches on the Graphics and In-game options.</li><li>Runs mode 5.</li><li>Runs `bsm status`, `bsm say` and `bsm save 3` against the running server.</li><li>Ends with `bsm stop`, which shows the countdown and saves.</li></ol> |
 | `run-list.ps1` | Mode 4: runs one list of actions and prints the bot's state trace. |
 | `rcon.ps1` | Sends console commands to the local server and prints the answers. |
 | `read-console.ps1` | Reads the text of the server's hidden console (compile and script errors show there). |
@@ -19,9 +20,11 @@ From the repository root, with the required game and server files installed:
 ```powershell
 $env:BSM_DATA_DIR = Join-Path $env:TEMP 'BsmMenuSelftest'
 .\docs\menu-selftest\run-selftest.ps1 -SetupArgs @('--map', 'zm_zod')
+# The Graphics and In-game options:
+.\docs\menu-selftest\run-selftest.ps1 -SetupArgs @('--map', 'zm_zod') -InGame
 ```
 
-The runner uses `target\release\bsm.exe`, prepares `server\UnrankedServer` inside the test data folder, and then installs the harness. It overwrites the test server's custom configuration and leaves the server running for inspection. Stop it afterward with `.\target\release\bsm.exe stop` in the same shell, then clear the override with `Remove-Item Env:BSM_DATA_DIR`.
+The runner uses `target\release\bsm.exe`, prepares `server\UnrankedServer` inside the test data folder, and then installs the harness. It overwrites the test server's custom configuration and leaves the server running for inspection (with `-InGame` it stops it at the end, to test the countdown). A run without `-InGame` switches the Graphics and In-game options off again. Stop it afterward with `.\target\release\bsm.exe stop` in the same shell, then clear the override with `Remove-Item Env:BSM_DATA_DIR`.
 
 Limits found while using it:
 

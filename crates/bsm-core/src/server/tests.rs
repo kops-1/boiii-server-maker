@@ -80,6 +80,53 @@ fn no_download() -> SetupOptions {
 }
 
 #[test]
+fn map_sound_banks_reach_a_server_with_its_own_sound_folder() {
+    let f = fake(true, true, true);
+    // The dedicated server ships a sound folder with the common banks only.
+    let server_snd = f.steam_server.join("zone").join("snd").join("all");
+    fs::create_dir_all(&server_snd).unwrap();
+    fs::write(server_snd.join("zm_common.all.sabl"), b"server common").unwrap();
+    let game_snd = f.game.join("zone").join("snd");
+    for (dir, name) in [
+        ("all", "zm_common.all.sabl"),
+        ("all", "zm_zod.all.sabl"),
+        ("en", "zm_zod_patch.en.sabs"),
+        ("en", "mp_common.en.sabs"),
+        ("all", "zm_tomb.all.sabl"),
+    ] {
+        fs::create_dir_all(game_snd.join(dir)).unwrap();
+        fs::write(game_snd.join(dir).join(name), format!("game {name}")).unwrap();
+    }
+    let env = env_of(&f, plain());
+    let lines = RefCell::new(Vec::<String>::new());
+    run_setup(&env, no_download(), &|l| lines.borrow_mut().push(l.to_string())).unwrap();
+
+    let snd = env.zone_dir().join("snd");
+    assert!(!fsutil::is_reparse_point(&snd));
+    assert_eq!(fs::read(snd.join("all").join("zm_zod.all.sabl")).unwrap(), b"game zm_zod.all.sabl");
+    assert_eq!(fs::read(snd.join("en").join("zm_zod_patch.en.sabs")).unwrap(), b"game zm_zod_patch.en.sabs");
+    // The server's own bank stays; banks of maps it does not play are not copied.
+    assert_eq!(fs::read(snd.join("all").join("zm_common.all.sabl")).unwrap(), b"server common");
+    assert!(!snd.join("en").join("mp_common.en.sabs").exists());
+    assert!(!snd.join("all").join("zm_tomb.all.sabl").exists());
+    assert!(
+        lines.borrow().iter().any(|l| l.contains("Zombies sound files: 2 copied")),
+        "{:?}",
+        lines.borrow()
+    );
+
+    // A zero-filled bank is replaced; a second run copies nothing.
+    let bank = snd.join("all").join("zm_zod.all.sabl");
+    fs::write(&bank, vec![0u8; 20]).unwrap();
+    lines.borrow_mut().clear();
+    run_setup(&env, no_download(), &|l| lines.borrow_mut().push(l.to_string())).unwrap();
+    assert_eq!(fs::read(&bank).unwrap(), b"game zm_zod.all.sabl");
+    lines.borrow_mut().clear();
+    run_setup(&env, no_download(), &|l| lines.borrow_mut().push(l.to_string())).unwrap();
+    assert!(!lines.borrow().iter().any(|l| l.contains("Zombies sound files")), "{:?}", lines.borrow());
+}
+
+#[test]
 fn power_loss_damage_is_noticed_and_repaired() {
     let f = fake(true, true, true);
     // Give the fake files real-looking content (the helper writes short text).
@@ -393,6 +440,293 @@ fn menu_script_is_complete_and_matches_the_config() {
     assert_eq!(MENU_SCRIPT.matches('{').count(), MENU_SCRIPT.matches('}').count());
     assert_eq!(MENU_SCRIPT.matches('(').count(), MENU_SCRIPT.matches(')').count());
     assert!(MENU_SCRIPT.is_ascii());
+}
+
+/// The dvars each of the other scripts reads; the config must set them all.
+const SCRIPT_DVARS: [(&str, &[&str]); 4] = [
+    (
+        "menu",
+        &[
+            "bsm_autosave_every",
+            "bsm_save_announce",
+            "bsm_save_menu_only",
+            "bsm_chat_saves",
+            "bsm_live",
+            "bsm_hud_style",
+        ],
+    ),
+    (
+        "hud",
+        &[
+            "bsm_hud_zombies",
+            "bsm_hud_health",
+            "bsm_hud_timers",
+            "bsm_hud_round",
+            "bsm_feed_joins",
+            "bsm_feed_downs",
+            "bsm_feed_powerups",
+            "bsm_welcome",
+            "bsm_messages",
+            "bsm_messages_minutes",
+            "bsm_hud_style",
+            "bsm_hud_position",
+            "bsm_hud_size",
+            "bsm_hud_title",
+        ],
+    ),
+    ("visuals", &["bsm_map_look"]),
+    ("display", &["bsm_fog_off", "bsm_dof_off"]),
+];
+
+#[test]
+fn ingame_scripts_are_complete_and_match_the_config() {
+    let cfg = config_text(&Settings::default(), &official("zm_zod")).unwrap();
+    for (name, dvars) in SCRIPT_DVARS {
+        let script = match name {
+            "menu" => MENU_SCRIPT,
+            "hud" => HUD_SCRIPT,
+            "visuals" => VISUALS_SCRIPT,
+            _ => DISPLAY_SCRIPT,
+        };
+        for dvar in dvars {
+            assert!(script.contains(&format!("(\"{dvar}\")")), "{name} script does not read {dvar}");
+            assert!(
+                script.contains(&format!("//   {dvar} ")),
+                "{name} script header does not document {dvar}"
+            );
+            assert!(cfg.contains(&format!("set {dvar} ")), "config does not set {dvar}");
+        }
+        assert_eq!(script.matches('{').count(), script.matches('}').count(), "{name}");
+        assert_eq!(script.matches('(').count(), script.matches(')').count(), "{name}");
+        assert!(script.is_ascii(), "{name}");
+        assert!(script.contains("autoexec function main()"), "{name}");
+    }
+    // Only the fog script may use functions that need BOIII 3.1.
+    for script in [MENU_SCRIPT, HUD_SCRIPT, VISUALS_SCRIPT] {
+        for newer in ["setclientdvar", "executecommand", "getcommand", "setname", "strftime", "say("] {
+            assert!(!script.to_lowercase().contains(newer), "{newer} would break BOIII 3.0 servers");
+        }
+    }
+    assert!(DISPLAY_SCRIPT.contains("setclientdvar(\"r_fog 0\")"));
+    assert!(DISPLAY_SCRIPT.contains("setclientdvar(\"r_dof_enable 0\")"));
+    // The live command file and the black-and-white looks match the app side.
+    assert!(MENU_SCRIPT.contains("\"BSMCMD;1\"") && MENU_SCRIPT.contains("\"servermaker/commands.txt\""));
+    assert!(MENU_SCRIPT.contains("BSMSTATUS;1") && MENU_SCRIPT.contains("\"servermaker/ack.txt\""));
+    for look in crate::visuals::LOOKS {
+        let block = case_block(VISUALS_SCRIPT, look.name);
+        for (_, vision_set) in look.vision_sets {
+            assert!(block.contains(&format!("\"{vision_set}\";")), "{} {vision_set}", look.name);
+        }
+    }
+}
+
+/// The lines of a script from `case "name":` up to its `break;`.
+fn case_block<'a>(script: &'a str, name: &str) -> &'a str {
+    let start =
+        script.find(&format!("case \"{name}\":")).unwrap_or_else(|| panic!("no case for style {name}"));
+    let rest = &script[start..];
+    &rest[..rest.find("break;").expect("case ends with break")]
+}
+
+#[test]
+fn hud_styles_match_the_scripts() {
+    use crate::hud_style::{gsc_color, STYLES};
+    for style in STYLES {
+        let hud = case_block(HUD_SCRIPT, style.name);
+        for (what, color) in [("label", style.label), ("value", style.value), ("accent", style.accent)] {
+            assert!(
+                hud.contains(&format!("t.{what} = {};", gsc_color(color))),
+                "{} {what}:\n{hud}",
+                style.name
+            );
+        }
+        match style.panel {
+            Some((color, alpha)) => {
+                assert!(hud.contains(&format!("t.panel = {};", gsc_color(color))), "{} panel", style.name);
+                assert!(hud.contains(&format!("t.panel_alpha = {alpha};")), "{} panel alpha", style.name);
+            }
+            None => assert!(!hud.contains("t.panel"), "{} has no panel", style.name),
+        }
+        if style.alpha != 0.95 {
+            assert!(hud.contains(&format!("t.alpha = {};", style.alpha)), "{} alpha", style.name);
+        }
+        assert!(hud.contains(&format!("t.code = \"{}\";", style.code)), "{} code", style.name);
+
+        let menu = case_block(MENU_SCRIPT, style.name);
+        assert!(
+            menu.contains(&format!("style.accent = {};", gsc_color(style.accent))),
+            "menu {}",
+            style.name
+        );
+        assert!(menu.contains(&format!("style.code = \"{}\";", style.code)), "menu {} code", style.name);
+        assert!(HUD_SCRIPT.contains("//   bsm_hud_style ") && HUD_SCRIPT.contains(style.name));
+    }
+    // "normal" is the default branch of the size switch.
+    for (size, _, scale) in crate::hud_style::SIZES {
+        if size == "normal" {
+            assert!(HUD_SCRIPT.contains(&format!("t.scale = {scale};")), "size {size}");
+        } else {
+            assert!(case_block(HUD_SCRIPT, size).contains(&format!("t.scale = {scale};")), "size {size}");
+        }
+    }
+}
+
+#[test]
+fn config_writes_the_hud_style_and_checks_the_title() {
+    let s = Settings {
+        hud_style: "neon".into(),
+        hud_position: "right".into(),
+        hud_size: "large".into(),
+        hud_title: "  ^5Kops Zombies  ".into(),
+        ..Settings::default()
+    };
+    let cfg = config_text(&s, &official("zm_zod")).unwrap();
+    for line in [
+        "set bsm_hud_style \"neon\"",
+        "set bsm_hud_position \"right\"",
+        "set bsm_hud_size \"large\"",
+        "set bsm_hud_title \"^5Kops Zombies\"",
+    ] {
+        assert!(cfg.contains(line), "missing: {line}");
+    }
+    // Unknown names fall back instead of reaching the scripts.
+    let odd =
+        Settings { hud_style: "rainbow".into(), hud_position: "x".into(), hud_size: "y".into(), ..s.clone() };
+    let cfg = config_text(&odd, &official("zm_zod")).unwrap();
+    assert!(cfg.contains("set bsm_hud_style \"classic\"") && cfg.contains("set bsm_hud_position \"left\""));
+    assert!(cfg.contains("set bsm_hud_size \"normal\""));
+    // The title is checked like the messages, and kept short.
+    for bad in ["a;b", "x".repeat(crate::hud_style::TITLE_MAX + 1).as_str(), "quote\""] {
+        let bad = Settings { hud_title: bad.into(), ..Settings::default() };
+        assert!(validate_settings(&bad).is_err(), "{:?}", bad.hud_title);
+    }
+    assert!(config_text(&Settings::default(), &official("zm_zod"))
+        .unwrap()
+        .contains("set bsm_hud_title \"\""));
+}
+
+#[test]
+fn ingame_scripts_are_installed_only_while_their_options_are_on() {
+    let f = fake(true, true, true);
+    let scripts = |env: &Env| {
+        [MENU_SCRIPT_REL, HUD_SCRIPT_REL, VISUALS_SCRIPT_REL, DISPLAY_SCRIPT_REL]
+            .map(|rel| env.server_dir.join(rel).is_file())
+    };
+
+    // Nothing on: no script of this tool at all.
+    let env = env_of(&f, plain());
+    run_setup(&env, no_download(), &|_| {}).unwrap();
+    assert_eq!(scripts(&env), [false; 4]);
+
+    // HUD and look options bring only their own script.
+    let s = Settings { hud_zombies: true, map_look: "bw".into(), ..plain() };
+    let env = env_of(&f, s);
+    install_scripts(&env, &|_| {}).unwrap();
+    assert_eq!(scripts(&env), [false, true, true, false]);
+    assert_eq!(fs::read_to_string(env.server_dir.join(HUD_SCRIPT_REL)).unwrap(), HUD_SCRIPT);
+
+    // Fog off needs BOIII 3.1 in the server folder.
+    let s = Settings { fog_off: true, live: true, ..plain() };
+    let env = env_of(&f, s);
+    let lines = RefCell::new(Vec::<String>::new());
+    install_scripts(&env, &|l| lines.borrow_mut().push(l.to_string())).unwrap();
+    assert_eq!(scripts(&env), [true, false, false, false], "live actions live in the menu script");
+    assert!(lines
+        .borrow()
+        .iter()
+        .any(|l| l.contains("no aiming blur need BOIII 3.1.0") && l.contains("unknown")));
+    assert!(!player_dvars_supported(&env));
+    fs::write(env.client_exe(), b"MZ\0BOIII V3.0.0 - Console\0").unwrap();
+    install_scripts(&env, &|_| {}).unwrap();
+    assert!(!scripts(&env)[3]);
+    assert_eq!(server_boiii_text(&env), "3.0.0");
+    fs::write(env.client_exe(), b"MZ\0BOIII V3.1.0 - Console\0").unwrap();
+    install_scripts(&env, &|_| {}).unwrap();
+    assert!(scripts(&env)[3] && player_dvars_supported(&env));
+
+    // The display script's earlier name is cleaned up.
+    let old = env.server_dir.join(r"boiii\custom_scripts\zm\servermaker_fog.gsc");
+    fs::write(&old, "// old").unwrap();
+    install_scripts(&env, &|_| {}).unwrap();
+    assert!(!old.exists());
+
+    // Everything off again removes them all.
+    let env = env_of(&f, plain());
+    install_scripts(&env, &|_| {}).unwrap();
+    assert_eq!(scripts(&env), [false; 4]);
+}
+
+#[test]
+fn config_writes_the_ingame_options() {
+    let s = Settings {
+        hud_zombies: true,
+        feed_downs: true,
+        map_look: "negative".into(),
+        dof_off: true,
+        autosave: true,
+        autosave_every: 3,
+        chat_saves: true,
+        save_menu_players_only: true,
+        live: true,
+        welcome_on: true,
+        welcome_text: "  Welcome to ^1Zod!  ".into(),
+        messages_on: true,
+        messages: vec!["Be nice".into(), "".into(), "Type !save 1".into()],
+        messages_minutes: 7,
+        ..Settings::default()
+    };
+    let cfg = config_text(&s, &official("zm_zod")).unwrap();
+    for line in [
+        "set bsm_hud_zombies \"1\"",
+        "set bsm_hud_health \"0\"",
+        "set bsm_feed_downs \"1\"",
+        "set bsm_map_look \"negative\"",
+        "set bsm_dof_off \"1\"",
+        "set bsm_fog_off \"0\"",
+        "set bsm_autosave_every \"3\"",
+        "set bsm_chat_saves \"1\"",
+        "set bsm_save_menu_only \"1\"",
+        "set bsm_live \"1\"",
+        "set bsm_welcome \"Welcome to ^1Zod!\"",
+        "set bsm_messages \"Be nice|Type !save 1\"",
+        "set bsm_messages_minutes \"7\"",
+    ] {
+        assert!(cfg.contains(line), "missing: {line}\n{cfg}");
+    }
+
+    // Texts are only written while their switch is on.
+    let off = Settings { welcome_on: false, messages_on: false, ..s.clone() };
+    let cfg = config_text(&off, &official("zm_zod")).unwrap();
+    assert!(cfg.contains("set bsm_welcome \"\"") && cfg.contains("set bsm_messages \"\""));
+    // ... and a bad text that is switched off does not stop the server.
+    let bad_off = Settings { welcome_text: "a\"; quit".into(), welcome_on: false, ..s.clone() };
+    assert!(validate_settings(&bad_off).is_ok());
+
+    // Bad texts are refused with a reason, before they reach the config.
+    for welcome in ["say \"hi\"", "a;quit", "back\\slash", "one|two", "caf\u{e9}", "line\nbreak"] {
+        let bad = Settings { welcome_text: welcome.into(), ..s.clone() };
+        assert!(validate_settings(&bad).is_err(), "{welcome:?}");
+    }
+    let long = Settings { welcome_text: "x".repeat(MESSAGE_MAX + 1), ..s.clone() };
+    assert!(validate_settings(&long).unwrap_err().to_string().contains("longer than 100"));
+    let many = Settings { messages: vec!["m".into(); MAX_MESSAGES + 1], ..s.clone() };
+    assert!(validate_settings(&many).unwrap_err().to_string().contains("At most 6"));
+    let bad_message = Settings { messages: vec!["ok".into(), "x;y".into()], ..s };
+    assert!(validate_settings(&bad_message).unwrap_err().to_string().contains("Rotating message 2"));
+}
+
+#[test]
+fn message_text_rules() {
+    assert_eq!(message_text("  Hello, world! 100% ^2green  ", "M").unwrap(), "Hello, world! 100% ^2green");
+    assert_eq!(message_text(&"x".repeat(MESSAGE_MAX), "M").unwrap().len(), MESSAGE_MAX);
+    for bad in ["", "   ", "tab\there", "\"", "\\", ";", "|", "\u{1F600}"] {
+        assert!(message_text(bad, "M").is_err(), "{bad:?}");
+    }
+    assert!(message_text("a|b", "The message")
+        .unwrap_err()
+        .to_string()
+        .starts_with("The message contains |"));
+    assert_eq!(messages_value(&[]).unwrap(), "");
 }
 
 fn official(map: &str) -> Selection {

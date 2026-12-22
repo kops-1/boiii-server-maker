@@ -2,8 +2,9 @@
 //! header), plus one module per tab.
 
 use crate::actions::Action;
+use crate::i18n::{self, t, tf, tl, tlf};
 use crate::theme::*;
-use crate::widgets::{big_button, status_dot};
+use crate::widgets::{big_button, paragraph, status_dot};
 use crate::{App, Tab};
 use bsm_core::server::State;
 use bsm_core::VERSION;
@@ -11,14 +12,19 @@ use eframe::egui::{self, Color32, RichText, Rounding};
 
 mod cheats;
 mod friends;
+mod graphics;
 mod host;
+mod hud_style;
+mod ingame;
 mod log;
 mod scores;
 mod setup;
 
-const TABS: [(Tab, &str); 6] = [
+const TABS: [(Tab, &str); 8] = [
     (Tab::Host, "Host"),
     (Tab::Cheats, "Cheats"),
+    (Tab::Graphics, "Graphics"),
+    (Tab::InGame, "In-game"),
     (Tab::Friends, "Friends"),
     (Tab::Setup, "Setup"),
     (Tab::Scores, "Scores"),
@@ -38,13 +44,13 @@ impl App {
         egui::SidePanel::left("nav").exact_width(190.0).resizable(false).frame(frame).show(ctx, |ui| {
             ui.add_space(6.0);
             ui.label(RichText::new("Boiii").size(26.0).strong().color(ACCENT));
-            ui.label(RichText::new("Server Maker").size(17.0).color(INK));
+            ui.label(RichText::new(t("Server Maker")).size(17.0).color(INK));
             ui.add_space(18.0);
 
             let needs_setup = self.discovered && !self.discovery.ready;
             for (tab, label) in TABS {
                 let selected = self.tab == tab;
-                let mut text = RichText::new(label).size(16.0);
+                let mut text = RichText::new(t(label)).size(16.0);
                 if selected {
                     text = text.strong().color(Color32::WHITE);
                 }
@@ -67,7 +73,15 @@ impl App {
             }
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                ui.label(RichText::new(format!("Version {VERSION}")).color(MUTED).size(12.5));
+                ui.label(RichText::new(tf("Version {}", &[VERSION])).color(MUTED).size(12.5));
+                // The window's language; takes effect at once.
+                ui.horizontal(|ui| {
+                    for (code, name) in i18n::LANGUAGES {
+                        let label = i18n::shape::visual(name);
+                        ui.selectable_value(&mut self.settings.language, code.to_string(), label);
+                    }
+                });
+                ui.label(RichText::new(t("Language")).color(MUTED).size(12.5));
             });
         });
     }
@@ -80,22 +94,25 @@ impl App {
             State::Running => {
                 let info = |key: &str| status.info.get(key).cloned().unwrap_or_else(|| "?".into());
                 let map = self.discovery.map_title(&info("mapname"));
-                let players = format!("{}/{} players", info("clients"), info("sv_maxclients"));
+                let players = tlf("{}/{} players", &[&info("clients"), &info("sv_maxclients")]);
                 StatusLine {
                     color: GOOD,
                     headline: "Running",
-                    detail: format!("{map}   -   {players}   -   UDP port {}", status.port),
+                    detail: tf("{}   -   {}   -   UDP port {}", &[&map, &players, &status.port.to_string()]),
                 }
             }
             State::Starting => StatusLine {
                 color: WARN,
                 headline: "Starting",
-                detail: format!("Loading the map on UDP port {}. This takes up to a minute.", status.port),
+                detail: tf(
+                    "Loading the map on UDP port {}. This takes up to a minute.",
+                    &[&status.port.to_string()],
+                ),
             },
             State::Stopped => StatusLine {
                 color: MUTED,
                 headline: "Stopped",
-                detail: "Choose a map and press Start server.".into(),
+                detail: t("Choose a map and press Start server."),
             },
         }
     }
@@ -116,16 +133,17 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     // The server's name, as players see it in the server list.
                     let name = self.settings.server_name.trim();
-                    let name = if name.is_empty() { "Unnamed server" } else { name };
+                    let name = if name.is_empty() { t("Unnamed server") } else { name.to_string() };
                     ui.label(RichText::new(name).size(24.0).strong().color(Color32::WHITE));
 
                     let detail = match &self.busy {
-                        Some(job) => format!("{job}..."),
+                        Some(job) => tf("{}...", &[&tl(job)]),
                         None => status.detail,
                     };
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let headline = status.headline.to_uppercase();
+                        let headline =
+                            if i18n::arabic() { t(status.headline) } else { status.headline.to_uppercase() };
                         ui.label(RichText::new(headline).size(13.0).strong().color(status.color));
                         ui.label(RichText::new(detail).color(MUTED).size(14.0));
                     });
@@ -142,26 +160,30 @@ impl App {
     /// Laid out right to left, so the first button added sits at the far right.
     fn header_buttons(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let idle = self.busy.is_none();
-        if big_button(ui, "Copy invite", FIELD, true) {
+        if big_button(ui, &t("Copy invite"), FIELD, true) {
             actions.push(Action::CopyInvite);
         }
 
         let star = egui::Button::new(RichText::new("\u{2605}").size(19.0).color(GOLD))
             .fill(FIELD)
             .min_size(egui::vec2(40.0, 38.0));
-        let star = ui.add(star).on_hover_text("Add this server to the Favorites list in the game on this PC");
+        let star = ui.add(star).on_hover_ui(|ui| {
+            ui.set_max_width(320.0);
+            let hint = tl("Add this server to the Favorites list in the game on this PC");
+            paragraph(ui, &hint, 13.5, INK);
+        });
         if star.clicked() {
             actions.push(Action::Favorite);
         }
 
-        if big_button(ui, "Play", ACCENT, idle) {
+        if big_button(ui, &t("Play"), ACCENT, idle) {
             actions.push(Action::Play);
         }
         if self.running() {
-            if big_button(ui, "Stop server", BAD, idle) {
+            if big_button(ui, &t("Stop server"), BAD, idle) {
                 actions.push(Action::Stop);
             }
-        } else if big_button(ui, "Start server", GOOD_BUTTON, idle) {
+        } else if big_button(ui, &t("Start server"), GOOD_BUTTON, idle) {
             actions.push(Action::Start);
         }
         if !idle {

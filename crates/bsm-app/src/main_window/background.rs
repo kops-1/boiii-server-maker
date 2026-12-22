@@ -4,11 +4,12 @@
 //! settings and reports through [`Message`]s, which [`App::handle_messages`]
 //! applies at the start of the next frame.
 
+use crate::i18n::{tl, tlf};
 use crate::{App, Dialog, Discovery, Tab};
 use bsm_core::netcheck::Level;
 use bsm_core::server::{self, CheckState, Env, State, Status};
 use bsm_core::settings::Settings;
-use bsm_core::{content, paths, saves, scores, Error, APP_TITLE};
+use bsm_core::{boiii, content, live, paths, saves, scores, Error, APP_TITLE};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -41,6 +42,10 @@ pub enum Message {
     Scores(Vec<scores::Game>),
     /// The list of saved games changed.
     Saves(Vec<saves::Save>),
+    /// What the in-game script last reported (live actions).
+    Live(Option<live::LiveStatus>),
+    /// A live command finished: the log line (English) and the toast text.
+    LiveDone(String, String),
     /// Switch to this tab.
     GoTo(Tab),
     /// The running job is over.
@@ -63,6 +68,7 @@ pub fn scan_pc(settings: Settings) -> Discovery {
         server_dir: env.server_dir.clone(),
         game_dir: env.game_dir.clone(),
         ready,
+        server_boiii: boiii::version_of(&env.client_exe()),
     }
 }
 
@@ -71,6 +77,9 @@ const MAX_LOG_LINES: usize = 3000;
 
 /// How often the status poller looks at the server.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The Proton VPN port is checked every this many polls (about 30 seconds).
+const VPN_CHECK_ROUNDS: u32 = 15;
 
 /// Time the players get to see the end-of-game screen before the map changes.
 const GAME_OVER_PAUSE: Duration = Duration::from_secs(8);
@@ -100,12 +109,33 @@ impl App {
     pub(crate) fn start_status_poller(&self, ctx: egui::Context) {
         let tx = self.tx.clone();
         let mut last_saves: Option<Vec<saves::Save>> = None;
+        let mut round = 0u32;
+        let mut warned_port: Option<u16> = None;
         std::thread::spawn(move || loop {
             let data = paths::data_dir();
             let env = Env::new(Settings::load(&data), data, Vec::new());
-            if tx.send(Message::Status(server::status(&env))).is_err() {
+            let status = server::status(&env);
+            let running_port = (status.state != State::Stopped).then_some(status.port);
+            if tx.send(Message::Status(status)).is_err() {
                 break; // the window is gone
             }
+
+            // Proton VPN can hand out a new forwarded port after a reconnect;
+            // friends then cannot reach the running server until it restarts.
+            if round.is_multiple_of(VPN_CHECK_ROUNDS) {
+                if let (Some(port), Some(fwd)) = (running_port, bsm_core::vpn::proton_forwarded()) {
+                    if port != fwd.internal && warned_port != Some(fwd.internal) {
+                        warned_port = Some(fwd.internal);
+                        let text = tlf(
+                            "Proton VPN now forwards port {}, but the server runs on port {}. Friends cannot reach it until you press Restart: the server then uses the new port. Send friends the new invite afterwards.",
+                            &[&fwd.internal.to_string(), &port.to_string()],
+                        );
+                        let _ = tx.send(Message::Log(text.clone()));
+                        let _ = tx.send(Message::Info(tl("Proton VPN port changed"), text));
+                    }
+                }
+            }
+            round = round.wrapping_add(1);
 
             // Saved games are written by the game; show new ones as they appear.
             let saves = saves::list(&env.server_dir);
@@ -113,6 +143,9 @@ impl App {
                 let _ = tx.send(Message::Saves(saves.clone()));
                 last_saves = Some(saves);
             }
+
+            // The in-game script's status, for the live actions.
+            let _ = tx.send(Message::Live(live::status(&env.server_dir)));
 
             // Finished games the server wrote to its log go onto the scoreboard.
             let finished_games = scores::import(&env.server_dir, &env.data_dir).unwrap_or(0);
@@ -222,9 +255,15 @@ impl App {
                     self.pictures.insert(name, path);
                 }
                 Message::Saves(saves) => self.saves = saves,
+                Message::Live(status) => self.live = status,
+                Message::LiveDone(text, toast) => {
+                    self.live_pending = false;
+                    self.log.push(text);
+                    self.toast(toast);
+                }
                 Message::Scores(games) => {
                     self.scores = games;
-                    self.toast("A finished game was added to the scoreboard");
+                    self.toast(tl("A finished game was added to the scoreboard"));
                 }
                 Message::GoTo(tab) => self.tab = tab,
                 Message::Done => {

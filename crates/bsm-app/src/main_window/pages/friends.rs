@@ -1,6 +1,7 @@
 //! Friends tab: invite commands, tunnel address and the network check.
 
 use crate::actions::Action;
+use crate::i18n::{t, tl};
 use crate::theme::*;
 use crate::widgets::{card, field_label, muted, status_dot, switch_row};
 use crate::App;
@@ -35,13 +36,13 @@ fn level_color(level: Level) -> egui::Color32 {
 
 impl App {
     pub(crate) fn friends_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        card(ui, "Invite", |ui| self.invite_card(ui, actions));
-        card(ui, "Tunnel address (Playit)", |ui| self.tunnel_card(ui));
-        card(ui, "Can friends reach me?", |ui| self.net_check_card(ui, actions));
+        card(ui, &t("Invite"), |ui| self.invite_card(ui, actions));
+        card(ui, &t("Tunnel address (Playit)"), |ui| self.tunnel_card(ui));
+        card(ui, &t("Can friends reach me?"), |ui| self.net_check_card(ui, actions));
     }
 
     fn invite_card(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        muted(ui, "Friends open the game console with the ~ key and paste this:");
+        muted(ui, &tl("Friends open the game console with the ~ key and paste this:"));
         ui.horizontal(|ui| {
             egui::Frame::none()
                 .fill(FIELD)
@@ -50,7 +51,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.label(RichText::new(self.invite()).monospace().size(15.0));
                 });
-            if ui.button("Copy").clicked() {
+            if ui.button(t("Copy")).clicked() {
                 actions.push(Action::CopyInvite);
             }
         });
@@ -59,22 +60,22 @@ impl App {
         let port = self.server_port();
         let addresses = net::addresses();
         if !addresses.is_empty() {
-            field_label(ui, "Other addresses of this PC");
+            field_label(ui, &t("Other addresses of this PC"));
         }
         for address in &addresses {
             ui.horizontal(|ui| {
                 let command = net::connect_command(&address.ip.to_string(), port, &self.settings.password);
-                if ui.small_button("Copy").clicked() {
+                if ui.small_button(t("Copy")).clicked() {
                     actions.push(Action::Copy(command.clone(), "Command"));
                 }
                 ui.label(RichText::new(command).monospace());
-                muted(ui, address_note(address.kind));
+                muted(ui, &tl(address_note(address.kind)));
             });
         }
     }
 
     fn tunnel_card(&mut self, ui: &mut egui::Ui) {
-        muted(ui, TUNNEL_HINT);
+        muted(ui, &tl(TUNNEL_HINT));
         ui.horizontal(|ui| {
             let address = egui::TextEdit::singleline(&mut self.settings.playit_address)
                 .desired_width(300.0)
@@ -82,7 +83,7 @@ impl App {
             ui.add(address);
             let valid = netcheck::normalize_tunnel(&self.settings.playit_address).is_some();
             if !self.settings.playit_address.trim().is_empty() && !valid {
-                ui.label(RichText::new("Needs the form host:port").color(WARN));
+                ui.label(RichText::new(t("Needs the form host:port")).color(WARN));
             }
         });
 
@@ -90,8 +91,8 @@ impl App {
         switch_row(
             ui,
             &mut use_tunnel,
-            "Use the tunnel address in invites",
-            "Keep the tunnel program running while you host.",
+            &t("Use the tunnel address in invites"),
+            &tl("Keep the tunnel program running while you host."),
         );
         // A half-typed address is never used in invites.
         let valid = netcheck::normalize_tunnel(&self.settings.playit_address).is_some();
@@ -100,14 +101,14 @@ impl App {
 
     fn net_check_card(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
-            if ui.add_enabled(self.busy.is_none(), egui::Button::new("Check network")).clicked() {
+            if ui.add_enabled(self.busy.is_none(), egui::Button::new(t("Check network"))).clicked() {
                 actions.push(Action::NetCheck);
             }
             if self.net_check_running {
                 ui.add(egui::Spinner::new());
-                muted(ui, "This takes a few seconds.");
+                muted(ui, &tl("This takes a few seconds."));
             } else {
-                muted(ui, NET_CHECK_HINT);
+                muted(ui, &tl(NET_CHECK_HINT));
             }
         });
 

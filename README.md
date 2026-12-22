@@ -23,7 +23,9 @@ A Rust desktop app for the BOIII client: discover your Steam installation, choos
 | Maps and mods | Select installed official Zombies maps and subscribed Workshop content. Workshop folders are linked instead of copied. |
 | Map rotation | Configure multiple maps and save map, mod, and gameplay presets. |
 | In-game menu | Manage weapons, perks, points, power-ups, movement, zombies, and player actions. Optionally restrict access by player name. |
-| Save and continue | Use three manual save slots or round autosaves; restore supported player and world state after restarting. |
+| Graphics | Use a colour grade the map has (black and white, negative, flare, Turned) and turn off fog and aiming blur in players' games (BOIII 3.1 or newer). Players install nothing. |
+| In-game info | Show zombies left, health, timers, and a round banner on screen; feed lines for joins, downs, and power-ups; welcome and rotating messages; a restart countdown and live messages from the app. Six styles (Classic, Blood, Neon, Gold, Toxic, Ghost), position, size, and a title line give each server its own look, with a preview in the app. |
+| Save and continue | Use three manual save slots, autosave every N rounds, `!save 1` and `!load 1` in game chat, or **Save now** in the app; restore supported player and world state after restarting. |
 | Scoreboard | Review finished games by round and player statistics. |
 | Playing with friends | Copy connection commands, add Favorites, configure a tunnel address, and inspect network connectivity. |
 
@@ -63,6 +65,9 @@ Run these commands from the installed application folder in PowerShell:
 .\bsm.exe saves
 .\bsm.exe stop
 .\bsm.exe start --continue 1
+.\bsm.exe start --hud-zombies on --live on
+.\bsm.exe say "Restarting after this round"
+.\bsm.exe save 1
 .\bsm.exe help
 ```
 
@@ -82,6 +87,7 @@ SteamCMD sign-in takes place in its own window. The app requests the account nam
 - **Menu controls:** action buttons, controller D-pad, and keys 1–4 are supported. Arrow keys require a one-time bind, available from the Cheats page.
 - **Repair:** the quick startup check detects some zero-filled files. Use **Repair files** for a full comparison against the source installation.
 - **Graphics compatibility:** `BoiiiServerMakerClassic.exe` provides a fallback interface for systems that cannot run the main window.
+- **Graphics and in-game info:** fog off and no aiming blur need BOIII 3.1 or newer on the server and on each player's PC; players with an older BOIII see no change. Map looks work only on maps that have them (Shadows of Evil, Kino der Toten). Anti-aliasing and ReShade-style filters are player-side settings and cannot be set by a server. In-game texts stay English: players' game fonts are not known to include Arabic. The on-screen info, chat commands, and countdown were checked with a test bot only; see [testing notes](docs/TESTING.md).
 
 Real-player menu interaction, remote joining, SteamCMD/client downloads, and broader map/mod compatibility still need validation. See [testing notes](docs/TESTING.md) for recorded coverage and outstanding checks.
 

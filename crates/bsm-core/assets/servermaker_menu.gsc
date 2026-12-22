@@ -11,8 +11,15 @@
 //   bsm_double_points 1 = double points, all game
 //   bsm_keep_perks    1 = players keep their perks when they go down
 //   bsm_scoreboard    1 = write each finished game to the game log for the scoreboard
-//   bsm_autosave      1 = save the game at the start of every round (slot "auto")
+//   bsm_autosave      1 = autosave to the slot "auto" at the start of a round
+//   bsm_autosave_every  autosave every this many rounds (1 = every round)
 //   bsm_autoload      slot to continue from when the game starts; empty = none
+//   bsm_save_announce 1 = tell everyone when the game is saved (loads are always announced)
+//   bsm_save_menu_only  1 = only the players on bsm_menu_players may save or load from chat
+//   bsm_chat_saves    1 = players type !save 1 / !load 1 (1, 2 or 3) in the chat
+//   bsm_live          1 = run commands from the host app and report the game's status
+//                     (see "live commands" at the end of this file)
+//   bsm_hud_style     look of announcements and the countdown (see servermaker_hud.gsc)
 //
 // Menu controls:
 //   open / close   hold AIM and press MELEE
@@ -66,7 +73,20 @@ autoexec function main()
         level thread bsm_scoreboard();
     }
     level.bsm_autosave = GetDvarInt("bsm_autosave") != 0;
+    level.bsm_autosave_every = GetDvarInt("bsm_autosave_every");
+    if (level.bsm_autosave_every < 1)
+    {
+        level.bsm_autosave_every = 1;
+    }
+    level.bsm_save_announce = GetDvarInt("bsm_save_announce") != 0;
+    level.bsm_save_menu_only = GetDvarInt("bsm_save_menu_only") != 0;
+    level.bsm_chat_saves = GetDvarInt("bsm_chat_saves") != 0;
+    level.bsm_style = bsm_style(GetDvarString("bsm_hud_style"));
     level thread bsm_autosave_watch();
+    if (GetDvarInt("bsm_live") != 0)
+    {
+        level thread bsm_live_watch();
+    }
     if (GetDvarString("bsm_autoload") != "")
     {
         level thread bsm_autoload(GetDvarString("bsm_autoload"));
@@ -178,6 +198,10 @@ bsm_on_connect()
     {
         level waittill("connected", player);
         player thread bsm_player();
+        if (level.bsm_chat_saves)
+        {
+            player thread bsm_chat_watch();
+        }
     }
 }
 
@@ -1196,14 +1220,7 @@ bsm_run(action, arg)
             break;
 
         case "save":
-            if (bsm_save_game(arg))
-            {
-                bsm_tell_all(self.name + " saved the game (slot " + arg + ", round " + level.round_number + ")");
-            }
-            else
-            {
-                self iprintlnbold("Saving failed");
-            }
+            bsm_save_announced(arg, self);
             break;
         case "load":
             self bsm_menu_close();
@@ -1535,11 +1552,84 @@ bsm_save_path(slot)
 
 bsm_tell_all(text)
 {
+    code = "";
+    if (isdefined(level.bsm_style))
+    {
+        code = level.bsm_style.code;
+    }
     players = GetPlayers();
     foreach (player in players)
     {
-        player iprintlnbold(text);
+        player iprintlnbold(code + text);
     }
+}
+
+// The accent colour and colour code of a style; the full table, with the
+// other colours, is in servermaker_hud.gsc.
+bsm_style(name)
+{
+    style = SpawnStruct();
+    switch (name)
+    {
+        case "blood":
+            style.accent = (0.9, 0.05, 0.05);
+            style.code = "^1";
+            break;
+        case "neon":
+            style.accent = (1, 0.25, 0.85);
+            style.code = "^5";
+            break;
+        case "gold":
+            style.accent = (1, 0.8, 0.2);
+            style.code = "^3";
+            break;
+        case "toxic":
+            style.accent = (0.55, 1, 0.15);
+            style.code = "^2";
+            break;
+        case "ghost":
+            style.accent = (1, 1, 1);
+            style.code = "^7";
+            break;
+        case "classic":
+        default:
+            style.accent = (0.85, 0.1, 0.1);
+            style.code = "";
+            break;
+    }
+    return style;
+}
+
+// Saves and tells about it: everyone when bsm_save_announce is on,
+// otherwise only the player who saved (who; undefined for the autosave and
+// the host app). Returns true if the save was written.
+bsm_save_announced(slot, who)
+{
+    if (!bsm_save_game(slot))
+    {
+        if (isdefined(who))
+        {
+            who iprintlnbold("Saving failed");
+        }
+        return false;
+    }
+    where = "slot " + slot + ", round " + level.round_number;
+    if (level.bsm_save_announce)
+    {
+        if (isdefined(who))
+        {
+            bsm_tell_all(who.name + " saved the game (" + where + ")");
+        }
+        else
+        {
+            bsm_tell_all("Game saved (" + where + ")");
+        }
+    }
+    else if (isdefined(who))
+    {
+        who iprintlnbold("Game saved (" + where + ")");
+    }
+    return true;
 }
 
 bsm_save_game(slot)
@@ -1727,7 +1817,8 @@ bsm_autoload(slot)
     bsm_load_game(slot, undefined);
 }
 
-// Saves to the slot "auto" whenever a new round begins.
+// Saves to the slot "auto" when a new round begins, every
+// bsm_autosave_every rounds.
 bsm_autosave_watch()
 {
     level endon("end_game");
@@ -1740,9 +1831,9 @@ bsm_autosave_watch()
             continue;
         }
         last = level.round_number;
-        if (level.bsm_autosave && last > 1 && GetPlayers().size > 0)
+        if (level.bsm_autosave && last > 1 && GetPlayers().size > 0 && (last - 1) % level.bsm_autosave_every == 0)
         {
-            bsm_save_game("auto");
+            bsm_save_announced("auto", undefined);
         }
     }
 }
@@ -1842,4 +1933,264 @@ bsm_restore_player(p)
             }
         }
     }
+}
+
+// True if this player may save and load from the chat.
+bsm_may_save()
+{
+    if (!level.bsm_save_menu_only)
+    {
+        return true;
+    }
+    return self bsm_allowed();
+}
+
+// "!save 2" / "!load 2" in the chat (BOIII sends every chat line to the
+// player as the notify "chat"; a build without it simply never sends it).
+bsm_chat_watch()
+{
+    self endon("disconnect");
+    for (;;)
+    {
+        self waittill("chat", text);
+        command = bsm_chat_command(text);
+        if (!isdefined(command))
+        {
+            continue;
+        }
+        if (!self bsm_may_save())
+        {
+            self iprintlnbold("Saving and loading is limited to some players here");
+            continue;
+        }
+        if (command.slot == "")
+        {
+            self iprintlnbold("Use " + command.name + " 1, 2 or 3");
+            continue;
+        }
+        if (command.name == "!save")
+        {
+            bsm_save_announced(command.slot, self);
+        }
+        else
+        {
+            level thread bsm_load_game(command.slot, self);
+        }
+    }
+}
+
+// Reads a chat line. Returns undefined if it is not !save or !load,
+// otherwise a struct with name and slot ("" when the slot is not 1, 2 or 3).
+bsm_chat_command(text)
+{
+    if (!isdefined(text))
+    {
+        return undefined;
+    }
+    words = StrTok(ToLower(text), " ");
+    if (words.size == 0 || (words[0] != "!save" && words[0] != "!load"))
+    {
+        return undefined;
+    }
+    command = SpawnStruct();
+    command.name = words[0];
+    command.slot = "1";
+    if (words.size > 1)
+    {
+        command.slot = words[1];
+    }
+    if (command.slot != "1" && command.slot != "2" && command.slot != "3")
+    {
+        command.slot = "";
+    }
+    return command;
+}
+
+// ------------------------------------------------------------------ live commands
+//
+// The host app talks to the running game through files in the same
+// folder as the saves (no rcon, no network port):
+//
+//   commands.txt  written by the app:  BSMCMD;1 / <seq>;<command>;<argument> ... / end
+//                 commands: say;<text>  save;<slot>  countdown;<seconds>
+//   ack.txt       written here after each command: <seq>;ok or <seq>;failed
+//   status.txt    written here every 5 seconds: BSMSTATUS;1, map, round, players
+//
+// Commands already in the file when the game starts count as done. This
+// keeps running after the game ends, so a countdown still shows before the
+// app changes the map.
+
+bsm_live_watch()
+{
+    path = "servermaker/commands.txt";
+    last = 0;
+    if (fileexists(path))
+    {
+        last = bsm_live_newest(readfile(path));
+    }
+    tick = 0;
+    for (;;)
+    {
+        if (tick % 5 == 0)
+        {
+            bsm_live_status();
+        }
+        tick++;
+        if (fileexists(path))
+        {
+            last = bsm_live_run(readfile(path), last);
+        }
+        wait 1;
+    }
+}
+
+// The command lines of a complete commands file, or undefined.
+bsm_live_lines(text)
+{
+    if (!isdefined(text))
+    {
+        return undefined;
+    }
+    lines = StrTok(text, "\n");
+    if (lines.size < 2 || lines[0] != "BSMCMD;1" || lines[lines.size - 1] != "end")
+    {
+        return undefined;
+    }
+    commands = [];
+    for (i = 1; i < lines.size - 1; i++)
+    {
+        fields = StrTok(lines[i], ";");
+        if (fields.size < 3)
+        {
+            continue;
+        }
+        command = SpawnStruct();
+        command.seq = Int(fields[0]);
+        command.name = fields[1];
+        command.arg = fields[2];
+        commands[commands.size] = command;
+    }
+    return commands;
+}
+
+// Highest command number in a commands file (0 if none).
+bsm_live_newest(text)
+{
+    newest = 0;
+    commands = bsm_live_lines(text);
+    if (!isdefined(commands))
+    {
+        return newest;
+    }
+    foreach (command in commands)
+    {
+        if (command.seq > newest)
+        {
+            newest = command.seq;
+        }
+    }
+    return newest;
+}
+
+// Runs the commands newer than last; returns the newest number run.
+bsm_live_run(text, last)
+{
+    commands = bsm_live_lines(text);
+    if (!isdefined(commands))
+    {
+        return last;
+    }
+    foreach (command in commands)
+    {
+        if (command.seq <= last)
+        {
+            continue;
+        }
+        last = command.seq;
+        result = "failed";
+        if (bsm_live_command(command.name, command.arg))
+        {
+            result = "ok";
+        }
+        writefile("servermaker/ack.txt", command.seq + ";" + result);
+    }
+    return last;
+}
+
+bsm_live_command(name, arg)
+{
+    switch (name)
+    {
+        case "say":
+            bsm_tell_all(arg);
+            return true;
+        case "save":
+            if (arg != "1" && arg != "2" && arg != "3" && arg != "auto")
+            {
+                return false;
+            }
+            return bsm_save_announced(arg, undefined);
+        case "countdown":
+            seconds = Int(arg);
+            if (seconds < 1)
+            {
+                return false;
+            }
+            level thread bsm_countdown(seconds);
+            return true;
+    }
+    return false;
+}
+
+bsm_live_status()
+{
+    round = 0;
+    if (isdefined(level.round_number))
+    {
+        round = level.round_number;
+    }
+    text = "BSMSTATUS;1\nmap;" + level.script + "\nround;" + round + "\nplayers;" + GetPlayers().size + "\n";
+    writefile("servermaker/status.txt", text);
+}
+
+// "Server restarting in N" at the top of everyone's screen, counting down.
+bsm_countdown(seconds)
+{
+    level notify("bsm_countdown");
+    level endon("bsm_countdown");
+    if (isdefined(level.bsm_countdown_text))
+    {
+        level.bsm_countdown_text Destroy();
+        level.bsm_countdown_value Destroy();
+    }
+    label = bsm_countdown_elem("right", -4);
+    label SetText("Server restarting in");
+    value = bsm_countdown_elem("left", 4);
+    level.bsm_countdown_text = label;
+    level.bsm_countdown_value = value;
+    bsm_tell_all("The server restarts in " + seconds + " seconds");
+    for (left = seconds; left > 0; left--)
+    {
+        value SetValue(left);
+        wait 1;
+    }
+    value SetValue(0);
+}
+
+bsm_countdown_elem(align, x)
+{
+    elem = NewHudElem();
+    elem.horzAlign = "center";
+    elem.vertAlign = "top";
+    elem.alignX = align;
+    elem.alignY = "top";
+    elem.x = x;
+    elem.y = 60;
+    elem.fontScale = 1.8;
+    elem.alpha = 1;
+    elem.sort = 30;
+    elem.foreground = true;
+    elem.hidewheninmenu = false;
+    elem.color = level.bsm_style.accent;
+    return elem;
 }

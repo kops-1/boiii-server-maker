@@ -68,7 +68,22 @@ struct App {
     ammo: nwg::CheckBox,
     perks: nwg::CheckBox,
     start_points: nwg::TextInput,
+    hud_zombies: nwg::CheckBox,
+    hud_health: nwg::CheckBox,
+    hud_timers: nwg::CheckBox,
+    hud_round: nwg::CheckBox,
+    feed_joins: nwg::CheckBox,
+    feed_downs: nwg::CheckBox,
+    feed_powerups: nwg::CheckBox,
+    fog_off: nwg::CheckBox,
+    black_white: nwg::CheckBox,
+    chat_saves: nwg::CheckBox,
+    live: nwg::CheckBox,
+    save_on_stop: nwg::CheckBox,
+    say_text: nwg::TextInput,
 
+    btn_say: nwg::Button,
+    btn_save_now: nwg::Button,
     btn_server_dir: nwg::Button,
     btn_open_dir: nwg::Button,
     btn_game_dir: nwg::Button,
@@ -178,6 +193,23 @@ impl App {
         s.god_all = is_checked(&self.god);
         s.ammo_all = is_checked(&self.ammo);
         s.start_perks = is_checked(&self.perks);
+        s.hud_zombies = is_checked(&self.hud_zombies);
+        s.hud_health = is_checked(&self.hud_health);
+        s.hud_timers = is_checked(&self.hud_timers);
+        s.hud_round = is_checked(&self.hud_round);
+        s.feed_joins = is_checked(&self.feed_joins);
+        s.feed_downs = is_checked(&self.feed_downs);
+        s.feed_powerups = is_checked(&self.feed_powerups);
+        s.fog_off = is_checked(&self.fog_off);
+        // The classic window offers one look; another one chosen elsewhere is kept.
+        if is_checked(&self.black_white) {
+            s.map_look = "bw".into();
+        } else if s.map_look == "bw" {
+            s.map_look.clear();
+        }
+        s.chat_saves = is_checked(&self.chat_saves);
+        s.live = is_checked(&self.live);
+        s.save_on_stop = is_checked(&self.save_on_stop);
         let points = self.start_points.text();
         s.start_points = if points.trim().is_empty() {
             0
@@ -263,7 +295,24 @@ impl App {
         self.folder_dialog.get_selected_item().ok().map(PathBuf::from)
     }
 
+    /// Puts the port Proton VPN forwards into the port box, so friends can
+    /// reach the server.
+    fn follow_vpn_port(&self) {
+        let Some(fwd) = bsm_core::vpn::proton_forwarded() else { return };
+        if self.port.text().trim() != fwd.internal.to_string() {
+            self.append_log(&format!(
+                "Proton VPN forwards port {}: the server now uses it instead of port {}, so friends can reach it.",
+                fwd.internal,
+                self.port.text().trim()
+            ));
+            self.port.set_text(&fwd.internal.to_string());
+        }
+    }
+
     fn on_click(&self, handle: &nwg::ControlHandle) {
+        if handle == &self.btn_setup.handle || handle == &self.btn_start.handle {
+            self.follow_vpn_port();
+        }
         if handle == &self.btn_setup.handle {
             self.run_job("Setup", |env, log, tx| {
                 match server::run_setup(env, SetupOptions::default(), log) {
@@ -300,7 +349,16 @@ impl App {
                 server::run_setup(env, SetupOptions { repair: true, ..SetupOptions::default() }, log)
             });
         } else if handle == &self.btn_stop.handle {
-            self.run_job("Stop server", |env, log, _| server::stop(env, log).map(|_| ()));
+            self.run_job("Stop server", |env, log, _| server::stop_for_players(env, log).map(|_| ()));
+        } else if handle == &self.btn_say.handle {
+            let text = self.say_text.text();
+            self.run_job("Send to all players", move |env, log, _| {
+                send_live(env, bsm_core::live::Command::Say(text.trim().to_string()), log)
+            });
+        } else if handle == &self.btn_save_now.handle {
+            self.run_job("Save now (slot 1)", |env, log, _| {
+                send_live(env, bsm_core::live::Command::Save("1".into()), log)
+            });
         } else if handle == &self.btn_play.handle {
             let wake = self.notice.sender();
             self.run_job("Play", move |env, log, tx| {
@@ -520,6 +578,27 @@ impl App {
     }
 }
 
+/// Sends a command to the in-game script and logs what happened.
+fn send_live(env: &Env, command: bsm_core::live::Command, log: &dyn Fn(&str)) -> Result<(), Error> {
+    use bsm_core::live;
+    if !env.settings.live {
+        return Err(Error::other(
+            "Tick \"Live actions\" first, then restart the server so the game script reads commands.",
+        ));
+    }
+    if !live::script_running(&env.server_dir) {
+        return Err(Error::other(
+            "The in-game script is not running. Start the server with \"Live actions\" ticked.",
+        ));
+    }
+    match live::send_and_wait(&env.server_dir, command)? {
+        Some(true) => log("Delivered."),
+        Some(false) => log("The game reported a problem."),
+        None => log("Not delivered: is the server running with Live actions on?"),
+    }
+    Ok(())
+}
+
 fn refresh_msg(settings: Settings) -> Msg {
     let env = Env::discover(settings);
     let found = env.content();
@@ -659,11 +738,34 @@ fn build() -> Result<Rc<App>, nwg::NwgError> {
     input(&mut app.start_points, &settings.start_points.to_string(), 630, 235, 90, false)?;
     label("(0 = normal start)", 730, 236, 200)?;
 
+    // In the game: on-screen info, feed lines, look, saves, live actions
+    label("On screen", 10, 268, 110)?;
+    check(&mut app.hud_zombies, "Zombies left", settings.hud_zombies, 125, 267, 120)?;
+    check(&mut app.hud_health, "Health", settings.hud_health, 255, 267, 100)?;
+    check(&mut app.hud_timers, "Timers", settings.hud_timers, 365, 267, 100)?;
+    check(&mut app.hud_round, "Round banner", settings.hud_round, 475, 267, 130)?;
+    label("Feed lines", 10, 300, 110)?;
+    check(&mut app.feed_joins, "Joins and leaves", settings.feed_joins, 125, 299, 150)?;
+    check(&mut app.feed_downs, "Downs and revives", settings.feed_downs, 285, 299, 150)?;
+    check(&mut app.feed_powerups, "Power-ups", settings.feed_powerups, 445, 299, 120)?;
+    label("Look and saves", 10, 332, 110)?;
+    check(&mut app.fog_off, "Fog off (BOIII 3.1+)", settings.fog_off, 125, 331, 165)?;
+    check(&mut app.black_white, "Black and white", settings.map_look == "bw", 300, 331, 140)?;
+    check(&mut app.chat_saves, "!save / !load in chat", settings.chat_saves, 450, 331, 170)?;
+    label("Live actions", 10, 364, 110)?;
+    check(&mut app.live, "Live actions", settings.live, 125, 363, 110)?;
+    check(&mut app.save_on_stop, "Save before stop", settings.save_on_stop, 245, 363, 150)?;
+    button(&mut app.btn_save_now, "Save now (slot 1)", 405, 361, 150)?;
+    label("Send to all", 10, 396, 110)?;
+    input(&mut app.say_text, "", 125, 395, 400, false)?;
+    button(&mut app.btn_say, "Send", 533, 393, 100)?;
+    label("(needs Live actions; restart the server after ticking it)", 645, 396, 285)?;
+
     // Checklist
     nwg::TextBox::builder()
         .text("Checking this PC...")
-        .position((10, 268))
-        .size((920, 176))
+        .position((10, 428))
+        .size((920, 80))
         .readonly(true)
         .font(Some(&app.mono))
         .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::AUTOVSCROLL)
@@ -671,29 +773,29 @@ fn build() -> Result<Rc<App>, nwg::NwgError> {
         .build(&mut app.checklist)?;
 
     // Actions
-    button(&mut app.btn_setup, "1. Run setup", 10, 452, 130)?;
-    button(&mut app.btn_start, "2. Start server", 148, 452, 130)?;
-    button(&mut app.btn_play, "3. Play", 286, 452, 110)?;
-    button(&mut app.btn_stop, "Stop server", 404, 452, 120)?;
-    button(&mut app.btn_copy, "Copy connect command", 532, 452, 180)?;
-    button(&mut app.btn_join, "How friends join", 720, 452, 150)?;
-    button(&mut app.btn_steam, "Install server through Steam", 10, 486, 210)?;
-    button(&mut app.btn_steamcmd, "Download with steamcmd", 230, 486, 190)?;
-    button(&mut app.btn_refresh, "Check again", 430, 486, 110)?;
-    button(&mut app.btn_logs, "Open log folder", 550, 486, 130)?;
-    button(&mut app.btn_repair, "Repair files", 690, 486, 150)?;
+    button(&mut app.btn_setup, "1. Run setup", 10, 516, 130)?;
+    button(&mut app.btn_start, "2. Start server", 148, 516, 130)?;
+    button(&mut app.btn_play, "3. Play", 286, 516, 110)?;
+    button(&mut app.btn_stop, "Stop server", 404, 516, 120)?;
+    button(&mut app.btn_copy, "Copy connect command", 532, 516, 180)?;
+    button(&mut app.btn_join, "How friends join", 720, 516, 150)?;
+    button(&mut app.btn_steam, "Install server through Steam", 10, 550, 210)?;
+    button(&mut app.btn_steamcmd, "Download with steamcmd", 230, 550, 190)?;
+    button(&mut app.btn_refresh, "Check again", 430, 550, 110)?;
+    button(&mut app.btn_logs, "Open log folder", 550, 550, 130)?;
+    button(&mut app.btn_repair, "Repair files", 690, 550, 150)?;
 
     nwg::Label::builder()
         .text("Server: checking...")
-        .position((10, 524))
+        .position((10, 588))
         .size((920, 22))
         .parent(w)
         .build(&mut app.status)?;
 
     nwg::TextBox::builder()
         .text("")
-        .position((10, 550))
-        .size((920, 214))
+        .position((10, 614))
+        .size((920, 150))
         .readonly(true)
         .font(Some(&app.mono))
         .flags(nwg::TextBoxFlags::VISIBLE | nwg::TextBoxFlags::VSCROLL | nwg::TextBoxFlags::AUTOVSCROLL)

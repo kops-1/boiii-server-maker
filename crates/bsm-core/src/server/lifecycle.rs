@@ -133,6 +133,7 @@ pub fn start(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
         return Err(Error::Other("The server is not set up yet. Run Setup first.".into()));
     }
     // Map, mod and menu options may have changed since setup.
+    ensure_map_sounds(env, log)?;
     let sel = prepare_content(env, log)?;
     // A damaged map file makes the server sit at "loading" for ever; say so instead.
     let damaged = damaged_files(env, Some(&map_file(env, &sel)));
@@ -141,6 +142,8 @@ pub fn start(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
     }
     install_scripts(env, log)?;
     write_config(env, &sel, log)?;
+    // Commands and status from an earlier game must not be taken for this one.
+    crate::live::clear(&env.server_dir);
     let fs_game = sel.fs_game();
     let port = env.settings.port;
     if !net::port_free(port) {
@@ -236,6 +239,17 @@ pub fn wait_until_running(env: &Env, timeout: Duration) -> Status {
 
 /// Stops the server. Only processes started from this server folder's
 /// `boiii.exe` are touched. Returns how many were stopped.
+/// Stops the server the way a host would: first the "restarting in N
+/// seconds" countdown and the save, when they are switched on (see
+/// [`crate::live::before_stop`]), then [`stop`].
+pub fn stop_for_players(env: &Env, log: &dyn Fn(&str)) -> Result<u32> {
+    if status(env).state != State::Stopped {
+        crate::live::before_stop(&env.settings, &env.server_dir, false, log);
+    }
+    stop(env, log)
+}
+
+/// Stops the server process right away.
 pub fn stop(env: &Env, log: &dyn Fn(&str)) -> Result<u32> {
     let mut pids: Vec<u32> = Vec::new();
     if let Some(p) = load_run(env).as_ref().and_then(managed_process) {

@@ -13,6 +13,65 @@ pub fn cfg_quote(value: &str, what: &str) -> Result<String> {
     Ok(format!("\"{value}\""))
 }
 
+/// Longest announcement or live message, in characters.
+pub const MESSAGE_MAX: usize = 100;
+/// Most rotating messages.
+pub const MAX_MESSAGES: usize = 6;
+/// Separates rotating messages in their config value.
+pub const MESSAGE_SEPARATOR: char = '|';
+
+/// Checks a message shown to players (welcome, rotating or live message) and
+/// returns it trimmed. Plain ASCII only: the game's fonts do not show every
+/// character, and quotes, backslashes, semicolons and `|` would break the
+/// config line or the list of messages.
+pub fn message_text(text: &str, what: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Error::Other(format!("{what} is empty.")));
+    }
+    if text.chars().count() > MESSAGE_MAX {
+        return Err(Error::Other(format!("{what} is longer than {MESSAGE_MAX} characters.")));
+    }
+    if text.chars().any(|c| c.is_control()) {
+        return Err(Error::Other(format!("{what} must fit on one line.")));
+    }
+    if let Some(c) =
+        text.chars().find(|&c| !c.is_ascii() || matches!(c, '"' | '\\' | ';' | MESSAGE_SEPARATOR))
+    {
+        return Err(Error::Other(format!(
+            "{what} contains {c}. Use plain letters, digits and punctuation, without quotes, backslashes, \
+             semicolons, | or accented letters."
+        )));
+    }
+    Ok(text.to_string())
+}
+
+/// Checks the title line above the on-screen info (may be empty).
+pub fn hud_title_text(title: &str) -> Result<String> {
+    if title.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let max = crate::hud_style::TITLE_MAX;
+    if title.trim().chars().count() > max {
+        return Err(Error::Other(format!("The title line is longer than {max} characters.")));
+    }
+    message_text(title, "The title line")
+}
+
+/// The config value of the rotating messages: checked and joined with `|`.
+pub fn messages_value(messages: &[String]) -> Result<String> {
+    let messages: Vec<&String> = messages.iter().filter(|m| !m.trim().is_empty()).collect();
+    if messages.len() > MAX_MESSAGES {
+        return Err(Error::Other(format!("At most {MAX_MESSAGES} rotating messages, please.")));
+    }
+    let checked = messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| message_text(m, &format!("Rotating message {}", i + 1)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(checked.join(&MESSAGE_SEPARATOR.to_string()))
+}
+
 pub fn valid_map(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -47,6 +106,19 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
         cfg_quote(&crate::settings::normalize_players(&s.menu_players), "The list of menu players")?;
     let on = |b: bool| if b { 1 } else { 0 };
     let workshop_id = sel.workshop_id();
+    // Texts are only checked (and written) while their switch is on.
+    let welcome = if s.welcome_active() {
+        message_text(&s.welcome_text, "The welcome message")?
+    } else {
+        String::new()
+    };
+    let messages = if s.messages_on { messages_value(&s.messages)? } else { String::new() };
+    let hud_title = hud_title_text(&s.hud_title)?;
+    let map_look = crate::visuals::look(&s.map_look).map(|l| l.name).unwrap_or("");
+    let hud_style = crate::hud_style::style(&s.hud_style).name;
+    let hud_position =
+        if crate::hud_style::valid_position(&s.hud_position) { &s.hud_position } else { "left" };
+    let hud_size = if crate::hud_style::valid_size(&s.hud_size) { &s.hud_size } else { "normal" };
     let script_options = format!(
         "set bsm_menu \"{}\"\n\
          set bsm_menu_players {menu_players}\n\
@@ -59,7 +131,29 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
          set bsm_keep_perks \"{}\"\n\
          set bsm_scoreboard \"{}\"\n\
          set bsm_autosave \"{}\"\n\
-         set bsm_autoload \"{}\"\n",
+         set bsm_autosave_every \"{}\"\n\
+         set bsm_autoload \"{}\"\n\
+         set bsm_save_announce \"{}\"\n\
+         set bsm_save_menu_only \"{}\"\n\
+         set bsm_chat_saves \"{}\"\n\
+         set bsm_live \"{}\"\n\
+         set bsm_hud_zombies \"{}\"\n\
+         set bsm_hud_health \"{}\"\n\
+         set bsm_hud_timers \"{}\"\n\
+         set bsm_hud_round \"{}\"\n\
+         set bsm_feed_joins \"{}\"\n\
+         set bsm_feed_downs \"{}\"\n\
+         set bsm_feed_powerups \"{}\"\n\
+         set bsm_hud_style \"{hud_style}\"\n\
+         set bsm_hud_position \"{hud_position}\"\n\
+         set bsm_hud_size \"{hud_size}\"\n\
+         set bsm_hud_title \"{hud_title}\"\n\
+         set bsm_welcome \"{welcome}\"\n\
+         set bsm_messages \"{messages}\"\n\
+         set bsm_messages_minutes \"{}\"\n\
+         set bsm_map_look \"{map_look}\"\n\
+         set bsm_fog_off \"{}\"\n\
+         set bsm_dof_off \"{}\"\n",
         on(s.menu),
         on(s.god_all),
         on(s.ammo_all),
@@ -70,7 +164,22 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
         on(s.keep_perks),
         on(s.scoreboard),
         on(s.autosave),
-        if crate::saves::valid_slot(&s.continue_save) { s.continue_save.as_str() } else { "" }
+        s.autosave_every.clamp(1, crate::settings::MAX_AUTOSAVE_EVERY),
+        if crate::saves::valid_slot(&s.continue_save) { s.continue_save.as_str() } else { "" },
+        on(s.save_announce),
+        on(s.save_menu_players_only),
+        on(s.chat_saves),
+        on(s.live),
+        on(s.hud_zombies),
+        on(s.hud_health),
+        on(s.hud_timers),
+        on(s.hud_round),
+        on(s.feed_joins),
+        on(s.feed_downs),
+        on(s.feed_powerups),
+        s.messages_minutes.clamp(1, crate::settings::MAX_MESSAGE_MINUTES),
+        on(s.fog_off),
+        on(s.dof_off),
     );
     if !valid_map(&s.map) {
         return Err(Error::Other(format!("\"{}\" is not a valid map name (example: zm_zod).", s.map)));
@@ -115,7 +224,7 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
          set g_deadChat \"0\"\n\
          set scr_firstGumFree \"1\"\n\
          \n\
-         // Mod menu and start options (read by {menu_script})\n\
+         // In-game options (read by {menu_script} and the other servermaker_*.gsc scripts)\n\
          {script_options}\
          \n\
          exec {CUSTOM_CFG_NAME}\n\
@@ -133,8 +242,10 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
 /// Writes or removes this tool's scripts in the server folder.
 ///
 /// * The lobby script is written only when the folder has none.
-/// * The menu script is there exactly while one of its options is on, so a
-///   normal game runs without any extra script.
+/// * Each in-game script is there exactly while one of its options is on, so
+///   with everything off a normal game runs without any extra script.
+/// * The fog script needs BOIII 3.1 in the server folder; with an older
+///   `boiii.exe` it would not compile, so it is left out.
 pub fn install_scripts(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
     let lobby = env.server_dir.join(LOBBY_SCRIPT_REL);
     if !lobby.exists() || wiped_text(&lobby) {
@@ -144,19 +255,54 @@ pub fn install_scripts(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
         io_ctx(fs::write(&lobby, LOBBY_SCRIPT), "write", &lobby)?;
         log("Lobby script added (lets the server load the chosen map directly).");
     }
-    let menu = env.server_dir.join(MENU_SCRIPT_REL);
-    if env.settings.any_script_option() {
-        let current = fs::read_to_string(&menu).unwrap_or_default();
-        if current != MENU_SCRIPT {
-            if let Some(parent) = menu.parent() {
-                io_ctx(fs::create_dir_all(parent), "create", parent)?;
+
+    let s = &env.settings;
+    let mut display = s.display_script_needed();
+    if display && !player_dvars_supported(env) {
+        display = false;
+        log(&format!(
+            "Fog off and no aiming blur need BOIII {} or newer in the server folder (found {}); left out.",
+            crate::boiii::CLIENT_DVARS,
+            server_boiii_text(env)
+        ));
+    }
+    let scripts = [
+        (MENU_SCRIPT_REL, MENU_SCRIPT, s.menu_script_needed(), "Mod menu script"),
+        (HUD_SCRIPT_REL, HUD_SCRIPT, s.hud_script_needed(), "In-game info script"),
+        (VISUALS_SCRIPT_REL, VISUALS_SCRIPT, s.visuals_script_needed(), "Map look script"),
+        (DISPLAY_SCRIPT_REL, DISPLAY_SCRIPT, display, "Player display script"),
+    ];
+    // An earlier name of the display script.
+    let old = env.server_dir.join(r"boiii\custom_scripts\zm\servermaker_fog.gsc");
+    if old.exists() {
+        io_ctx(fs::remove_file(&old), "remove", &old)?;
+    }
+    for (rel, text, needed, what) in scripts {
+        let path = env.server_dir.join(rel);
+        if needed {
+            if fs::read_to_string(&path).unwrap_or_default() != text {
+                if let Some(parent) = path.parent() {
+                    io_ctx(fs::create_dir_all(parent), "create", parent)?;
+                }
+                io_ctx(fs::write(&path, text), "write", &path)?;
             }
-            io_ctx(fs::write(&menu, MENU_SCRIPT), "write", &menu)?;
+            log(&format!("{what} in place: {}", path.display()));
+        } else if path.exists() {
+            io_ctx(fs::remove_file(&path), "remove", &path)?;
+            log(&format!("{what} removed (its options are off)."));
         }
-        log(&format!("Mod menu script in place: {}", menu.display()));
-    } else if menu.exists() {
-        io_ctx(fs::remove_file(&menu), "remove", &menu)?;
-        log("Mod menu script removed (all its options are off).");
     }
     Ok(())
+}
+
+/// True if the server's `boiii.exe` can set dvars on players' games (fog off, aiming blur).
+pub fn player_dvars_supported(env: &Env) -> bool {
+    crate::boiii::version_of(&env.client_exe()).is_some_and(|v| v >= crate::boiii::CLIENT_DVARS)
+}
+
+/// "3.0.0", or "an unknown version" when the server's `boiii.exe` does not say.
+pub fn server_boiii_text(env: &Env) -> String {
+    crate::boiii::version_of(&env.client_exe())
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "an unknown version".into())
 }

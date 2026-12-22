@@ -38,6 +38,17 @@ pub use crate::content::OFFICIAL_MAPS;
 /// only while one of its options is switched on).
 pub const MENU_SCRIPT: &str = include_str!("../../assets/servermaker_menu.gsc");
 pub const MENU_SCRIPT_REL: &str = r"boiii\custom_scripts\zm\servermaker_menu.gsc";
+/// On-screen info, feed lines and announcements (written only while one of them is on).
+pub const HUD_SCRIPT: &str = include_str!("../../assets/servermaker_hud.gsc");
+pub const HUD_SCRIPT_REL: &str = r"boiii\custom_scripts\zm\servermaker_hud.gsc";
+/// A colour grade on maps that have one (written only while one is chosen).
+pub const VISUALS_SCRIPT: &str = include_str!("../../assets/servermaker_visuals.gsc");
+pub const VISUALS_SCRIPT_REL: &str = r"boiii\custom_scripts\zm\servermaker_visuals.gsc";
+/// Display settings on the players' games (fog, aiming blur). Uses
+/// `setclientdvar`, which only BOIII 3.1 and newer have, so it is its own
+/// file (see `install_scripts`).
+pub const DISPLAY_SCRIPT: &str = include_str!("../../assets/servermaker_display.gsc");
+pub const DISPLAY_SCRIPT_REL: &str = r"boiii\custom_scripts\zm\servermaker_display.gsc";
 /// Community lobby script from the BOIII server configuration: it makes
 /// `sv_skip_lobby` load the map from `sv_maprotation`. Written only if the
 /// server folder has none.

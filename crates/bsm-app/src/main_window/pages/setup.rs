@@ -1,6 +1,7 @@
 //! Setup tab: the checklist, getting the server files, and folder choices.
 
 use crate::actions::Action;
+use crate::i18n::{t, tl};
 use crate::theme::*;
 use crate::widgets::{big_button, card, muted, status_dot};
 use crate::App;
@@ -33,15 +34,15 @@ fn path_label(ui: &mut egui::Ui, text: String) {
 
 impl App {
     pub(crate) fn setup_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        card(ui, "Checklist", |ui| self.checklist_card(ui, actions));
-        card(ui, "Server files", |ui| self.server_files_card(ui, actions));
-        card(ui, "Folders", |ui| self.folders_card(ui, actions));
+        card(ui, &t("Checklist"), |ui| self.checklist_card(ui, actions));
+        card(ui, &t("Server files"), |ui| self.server_files_card(ui, actions));
+        card(ui, &t("Folders"), |ui| self.folders_card(ui, actions));
     }
 
     fn checklist_card(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let idle = self.busy.is_none();
         if !self.discovered {
-            muted(ui, "Checking this PC...");
+            muted(ui, &tl("Checking this PC..."));
         }
         egui::Grid::new("checks").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
             for check in &self.discovery.checks {
@@ -51,14 +52,14 @@ impl App {
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if big_button(ui, "Run setup", ACCENT, idle) {
+            if big_button(ui, &t("Run setup"), ACCENT, idle) {
                 actions.push(Action::Setup);
             }
-            if ui.add_enabled(idle, egui::Button::new("Check again")).clicked() {
+            if ui.add_enabled(idle, egui::Button::new(t("Check again"))).clicked() {
                 actions.push(Action::Refresh);
             }
-            let repair = ui.add_enabled(idle && !self.running(), egui::Button::new("Repair files"));
-            if repair.on_hover_text(REPAIR_HINT).clicked() {
+            let repair = ui.add_enabled(idle && !self.running(), egui::Button::new(t("Repair files")));
+            if repair.on_hover_text(t(REPAIR_HINT)).clicked() {
                 actions.push(Action::Repair);
             }
         });
@@ -66,22 +67,22 @@ impl App {
 
     fn server_files_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let idle = self.busy.is_none();
-        muted(ui, SERVER_TOOL);
+        muted(ui, &tl(SERVER_TOOL));
         ui.horizontal(|ui| {
-            if ui.add_enabled(idle, egui::Button::new("Install through Steam")).clicked() {
+            if ui.add_enabled(idle, egui::Button::new(t("Install through Steam"))).clicked() {
                 actions.push(Action::SteamInstall);
             }
-            muted(ui, "Easiest. When Steam has finished, press Start server.");
+            muted(ui, &tl("Easiest. When Steam has finished, press Start server."));
         });
 
         ui.separator();
-        muted(ui, STEAMCMD_HINT);
+        muted(ui, &tl(STEAMCMD_HINT));
         ui.horizontal(|ui| {
             let login = egui::TextEdit::singleline(&mut self.settings.steam_user)
                 .desired_width(220.0)
-                .hint_text("Steam login name");
+                .hint_text(t("Steam login name"));
             ui.add(login);
-            if ui.add_enabled(idle, egui::Button::new("Download with steamcmd")).clicked() {
+            if ui.add_enabled(idle, egui::Button::new(t("Download with steamcmd"))).clicked() {
                 actions.push(Action::Steamcmd);
             }
         });
@@ -91,13 +92,13 @@ impl App {
         let idle = self.busy.is_none();
         let server_dir = &self.discovery.server_dir;
         egui::Grid::new("folders").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("Server");
+            ui.label(t("Server"));
             path_label(ui, server_dir.display().to_string());
             ui.horizontal(|ui| {
-                if ui.add_enabled(idle, egui::Button::new("Change")).clicked() {
+                if ui.add_enabled(idle, egui::Button::new(t("Change"))).clicked() {
                     actions.push(Action::PickServerDir);
                 }
-                if ui.add_enabled(server_dir.is_dir(), egui::Button::new("Open")).clicked() {
+                if ui.add_enabled(server_dir.is_dir(), egui::Button::new(t("Open"))).clicked() {
                     actions.push(Action::Open(server_dir.clone()));
                 }
             });
@@ -106,17 +107,17 @@ impl App {
             ui.label("Black Ops III");
             let game_dir = match &self.discovery.game_dir {
                 Some(dir) => dir.display().to_string(),
-                None => "not found".into(),
+                None => t("not found"),
             };
             path_label(ui, game_dir);
-            if ui.add_enabled(idle, egui::Button::new("Change")).clicked() {
+            if ui.add_enabled(idle, egui::Button::new(t("Change"))).clicked() {
                 actions.push(Action::PickGameDir);
             }
             ui.end_row();
         });
 
         let chosen_by_hand = self.settings.server_dir.is_some() || self.settings.game_dir.is_some();
-        if chosen_by_hand && ui.add_enabled(idle, egui::Button::new("Automatic folders")).clicked() {
+        if chosen_by_hand && ui.add_enabled(idle, egui::Button::new(t("Automatic folders"))).clicked() {
             actions.push(Action::AutoDirs);
         }
     }
@@ -126,7 +127,7 @@ fn checklist_row(ui: &mut egui::Ui, check: &Check) {
     let (color, label) = check_badge(check.state);
     ui.horizontal(|ui| {
         status_dot(ui, egui::vec2(12.0, 20.0), 5.0, color);
-        ui.label(RichText::new(label).color(color).size(13.0));
+        ui.label(RichText::new(t(label)).color(color).size(13.0));
     });
     ui.label(RichText::new(check.name).strong());
     ui.add(egui::Label::new(RichText::new(&check.detail).color(MUTED).size(13.5)).wrap());

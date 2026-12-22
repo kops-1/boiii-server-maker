@@ -140,8 +140,10 @@ fn read_workshop_item(dir: &Path) -> Option<Item> {
 /// Everything the server could run.
 ///
 /// * Official maps whose `.ff` is in the server's or the game's `zone` folder.
-/// * Workshop maps and mods in the game's `usermaps` / `mods` folders and in
-///   the workshop folder of every Steam library.
+/// * Workshop maps and mods copied into the server's own `usermaps` / `mods`
+///   folders (so a portable server folder works without the game or Steam),
+///   then those in the game's folders and in every Steam library's workshop
+///   folder.
 pub fn scan(game_dir: Option<&Path>, server_zone: &Path, libraries: &[PathBuf]) -> Content {
     let mut content = Content::default();
 
@@ -161,21 +163,33 @@ pub fn scan(game_dir: Option<&Path>, server_zone: &Path, libraries: &[PathBuf]) 
         }
     }
 
+    // (folder, whether it is inside the server folder)
     let mut roots = Vec::new();
+    if let Some(server_dir) = server_zone.parent() {
+        roots.push((server_dir.join("usermaps"), true));
+        roots.push((server_dir.join("mods"), true));
+    }
     if let Some(g) = game_dir {
-        roots.push(g.join("usermaps"));
-        roots.push(g.join("mods"));
+        roots.push((g.join("usermaps"), false));
+        roots.push((g.join("mods"), false));
     }
     for lib in libraries {
-        roots.push(
+        roots.push((
             lib.join("steamapps").join("workshop").join("content").join(crate::steam::APP_BO3.to_string()),
-        );
+            false,
+        ));
     }
     let mut seen = HashSet::new();
     let mut workshop = Vec::new();
-    for root in roots {
+    for (root, in_server) in roots {
         let Ok(rd) = fs::read_dir(&root) else { continue };
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            // In the server folder, `<id>\zone` links made by `link_workshop`
+            // point at content found elsewhere; only real copies count.
+            .filter(|p| p.is_dir() && !(in_server && fsutil::is_reparse_point(&p.join("zone"))))
+            .collect();
         dirs.sort();
         for dir in dirs {
             if let Some(item) = read_workshop_item(&dir) {
@@ -406,6 +420,39 @@ mod tests {
         // Nothing found anywhere is fine.
         let empty = scan(None, &tmp.path().join("nope"), &[]);
         assert!(empty.maps.is_empty() && empty.mods.is_empty());
+    }
+
+    #[test]
+    fn finds_maps_copied_into_the_server_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = tmp.path().join("server");
+        let server_zone = server.join("zone");
+        fs::create_dir_all(&server_zone).unwrap();
+        // A copy in usermaps\<codename>\zone, as a portable folder has it.
+        let copy = server.join("usermaps").join("zm_prison").join("zone");
+        fs::create_dir_all(&copy).unwrap();
+        fs::write(
+            copy.join("workshop.json"),
+            r#"{"FolderName":"zm_prison","PublisherID":"3373649394","Title":"MOB OF THE DEAD","Type":"map"}"#,
+        )
+        .unwrap();
+        fs::write(copy.join("zm_prison.ff"), b"ff").unwrap();
+        // The same item in a Steam library: the server's own copy wins.
+        let lib = tmp.path().join("lib");
+        let ws = lib.join("steamapps").join("workshop").join("content").join("311210");
+        workshop_item(&ws, "3373649394", "map", "zm_prison", "MOB OF THE DEAD", true);
+        // A link made by link_workshop is not a second copy.
+        let town = workshop_item(&ws, "1624257987", "map", "zm_town", "TOWN REIMAGINED", true);
+        fsutil::make_junction(&town, &server.join("usermaps").join("1624257987").join("zone")).unwrap();
+
+        let c = scan(None, &server_zone, std::slice::from_ref(&lib));
+        let maps: Vec<(&str, &Path)> = c.maps.iter().map(|m| (m.name.as_str(), m.path.as_path())).collect();
+        assert_eq!(maps, vec![("zm_prison", copy.as_path()), ("zm_town", town.as_path())]);
+
+        // Without Steam at all, the copy is still found.
+        let c = scan(None, &server_zone, &[]);
+        assert_eq!(c.maps.len(), 1);
+        assert_eq!(c.map("zm_prison").unwrap().id, "3373649394");
     }
 
     #[test]

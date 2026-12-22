@@ -5,11 +5,14 @@
 //! path. Locations are discovered at run time (registry, `libraryfolders.vdf`)
 //! and the tool's own data lives in the per-user app data folder.
 
+pub mod boiii;
 pub mod content;
 pub mod download;
 pub mod error;
 pub mod fsutil;
 pub mod game;
+pub mod hud_style;
+pub mod live;
 pub mod net;
 pub mod netcheck;
 pub mod paths;
@@ -22,6 +25,8 @@ pub mod settings;
 pub mod steam;
 pub mod steamcmd;
 pub mod vdf;
+pub mod visuals;
+pub mod vpn;
 
 pub use error::{Error, Result};
 

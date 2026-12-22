@@ -47,6 +47,11 @@ Host      Map, mod, server name, password, players, port, the map rotation
           and presets. A preset remembers the map, the mod, the rotation
           and the cheat switches. The server name is shown at the top.
 Cheats    The in-game mod menu and the switches that apply to every player.
+Graphics  Map looks (colour grades the map has) and display settings for
+          every player. Shows the BOIII version found in the server folder
+          and which maps have the chosen look.
+In-game   On-screen info, feed lines, announcements, saved-game options and
+          live actions (messages and saves while the server runs).
 Friends   The invite, the other addresses of this PC, a tunnel address
           (Playit) for invites, and "Check network", which looks at the
           firewall, your public address and the BOIII server list. It
@@ -56,6 +61,11 @@ Setup     The checklist, Run setup, Repair files, getting the server files,
 Scores    Best games: the round reached and each player's kills, headshots,
           points and downs, recorded when a game ends.
 Log       What the program did.
+
+Language: the switch at the bottom of the sidebar shows the window in
+English or Arabic (العربية). It changes at once. The log, error messages from
+the server tools, the classic window and the command line stay English, and so
+does everything players see in the game.
 
 If the window does not open or looks broken (very old graphics driver),
 start BoiiiServerMakerClassic.exe in the program folder: the same functions
@@ -67,6 +77,10 @@ Maps and mods
 -------------
 "Map" lists every Zombies map this PC can host: the official maps you own
 and the Steam Workshop maps you are subscribed to (marked "workshop").
+The base game has Shadows of Evil; the other official maps come with the
+DLC packs. Install a DLC in Steam (Black Ops III > Properties > DLC), then
+press "Check again": the next Setup or Start copies its map into the server
+folder by itself.
 "Mod" lists your Workshop mods; "No mod" is the normal game. To get more,
 subscribe in the Steam Workshop, let Steam finish downloading, and press
 "Check again". Workshop content is linked into the server folder, never
@@ -147,6 +161,68 @@ perks, and starting points.
 With everything switched off the server runs a normal game and no extra script
 is placed in the server folder.
 
+Graphics
+--------
+On the Graphics page. Nothing is installed on the players' PCs.
+
+Map look: a colour grade the map itself has, for every player. Black and
+white works on Shadows of Evil and Kino der Toten; Negative, Flare and Turned
+work on Kino der Toten. Other official maps stay as they are. Workshop maps
+are checked when they load and skipped if they have none. The page lists the
+selected map, or the maps of the rotation, with yes or no.
+
+Player display: "Fog off" turns the map's fog off and "No aiming blur" turns
+off the blur when aiming down sights, in each player's game. Both need BOIII
+3.1 or newer in the server folder and on each player's PC; players with an
+older BOIII see no change. Their own settings come back when they leave. If
+the server folder has an older BOIII, these are left out; BOIII usually
+updates itself when the server starts, and the version is checked again then.
+
+Not possible from a server: anti-aliasing, sharpening, brightness, sun, sky
+and ReShade-style filters. They are settings or programs on each player's own
+PC. Players set anti-aliasing and brightness in the game's Options menu.
+
+In-game info
+------------
+On the In-game page. Each item is its own switch, off by default. Options on
+this page apply at the next server start; while the server runs, a banner
+offers Restart.
+
+On screen (top left or top right of each player's screen): Zombies left,
+Health, Timers (round time and game time). Round banner: "ROUND 12" in the
+middle when a round starts.
+
+Style: the look of everything this program shows in the game, so your server
+looks like your own. Choose a style (Classic, Blood, Neon, Gold, Toxic or
+Ghost); it colours the on-screen info, the round banner, the countdown, the
+feed lines and the announcements, and some styles add a dark panel behind the
+info. Choose the side (top left or top right), the text size (small, normal
+or large) and an optional title line above the info, such as your server's
+name (up to 32 characters; colour codes like ^1 work). The page shows a
+preview of a player's screen.
+
+Feed messages: joins and leaves; downs, revives and bleed-outs; power-ups
+dropped.
+
+Announcements: a welcome message, shown to each player on first spawn; and
+rotating messages, one per line, up to 6 lines of up to 100 characters,
+shown every 1 to 120 minutes. Use plain letters, digits and punctuation: no
+quotes, backslashes, semicolons, |, or accented letters.
+
+Saved games: autosave every N rounds (slot "auto"). Announce saves tells
+everyone when the game is saved; loads are always announced. Players can type
+!save 1 or !load 1 (slots 1 to 3) in the game chat. Choose whether everyone
+may do this, or only the players in the mod menu's list.
+
+Live actions: the in-game script reads commands from this program through a
+file in the server folder. No remote console and no extra network port are
+used. Switch it on and restart the server once. While the server runs and the
+game reports in, the page shows "Send to all players" and "Save now" (slot 1,
+2 or 3). The countdown ("restarting in N seconds": off, 10, 30 or 60 s) is
+shown to players before the program stops or restarts the server, and before
+it changes to the next Workshop map of a rotation. "Save before stopping"
+saves to slot "auto" first.
+
 If the server stays at "loading the map"
 ----------------------------------------
 A power cut or a full disk during setup can leave game files in the server
@@ -171,8 +247,20 @@ bsm.exe does the same from a terminal:
     bsm start --wait 180
     bsm play
     bsm stop
+    bsm stop --now
+    bsm say "Restarting after this round"
+    bsm save 1
     bsm join
     bsm help
+
+The options for the new features are saved like the others: --fog-off,
+--black-white, --hud-zombies, --hud-health, --hud-timers, --hud-round,
+--map-look, --dof-off, --feed-joins, --feed-downs, --feed-powerups,
+--hud-style, --hud-position,
+--hud-size, --hud-title, --welcome, --messages,
+--messages-every, --autosave-every, --save-announce, --save-who, --chat-saves,
+--live, --countdown and --save-on-stop. "bsm help" describes each one.
+"bsm say" and "bsm save" need --live on at the last start.
 
 Where things are kept
 ---------------------

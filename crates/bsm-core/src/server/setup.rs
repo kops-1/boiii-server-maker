@@ -230,6 +230,71 @@ pub fn copy_zombies_files(env: &Env, opts: SetupOptions, log: &dyn Fn(&str)) -> 
     Ok(())
 }
 
+/// Sound banks every Zombies map loads.
+const ZM_COMMON_SOUNDS: [&str; 3] = ["zm_common", "zm_levelcommon", "zm_patch"];
+
+/// The dedicated server brings its own `zone\snd` folder, which has only the
+/// common banks; a map whose banks are missing stops loading with "sound bank
+/// ... failed to load". This copies the game's banks for the maps the server
+/// plays (and the common ones) when they are missing or zero-filled there.
+/// When `snd` is a link to the game's folder there is nothing to do.
+pub fn ensure_map_sounds(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
+    let Some(game) = &env.game_dir else { return Ok(()) };
+    let src = game.join("zone").join("snd");
+    let dst = env.zone_dir().join("snd");
+    if !src.is_dir() || !dst.is_dir() || fsutil::is_reparse_point(&dst) {
+        return Ok(());
+    }
+    let mut wanted: Vec<String> = ZM_COMMON_SOUNDS.iter().map(|s| s.to_string()).collect();
+    for map in env.settings.play_list() {
+        let map = map.to_ascii_lowercase();
+        wanted.push(format!("{map}_patch"));
+        wanted.push(map);
+    }
+    let (copied, bytes) = copy_zm_sounds(&src, &dst, &wanted, log)?;
+    if copied > 0 {
+        log(&format!("Zombies sound files: {copied} copied ({}).", mb(bytes)));
+    }
+    Ok(())
+}
+
+/// Copies the banks in `src` (and its language folders) whose name before the
+/// first dot is in `wanted`, when missing or zero-filled in `dst`. Files the
+/// server already has are left alone. Returns (files copied, bytes).
+fn copy_zm_sounds(src: &Path, dst: &Path, wanted: &[String], log: &dyn Fn(&str)) -> Result<(u32, u64)> {
+    let (mut copied, mut bytes) = (0u32, 0u64);
+    for entry in fs::read_dir(src).into_iter().flatten().flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let name = entry.file_name();
+        let from = entry.path();
+        let to = dst.join(&name);
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        let bank = lower.split('.').next().unwrap_or("");
+        if kind.is_dir() {
+            let (c, b) = copy_zm_sounds(&from, &to, wanted, log)?;
+            copied += c;
+            bytes += b;
+        } else if kind.is_file() && wanted.iter().any(|w| w == bank) {
+            let present = to.is_file();
+            if present && !fsutil::looks_zeroed(&to) {
+                continue;
+            }
+            let len = fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
+            if fsutil::copy_if_different(&from, &to, present)? {
+                log(&format!(
+                    "  {} sound {} ({})",
+                    if present { "replaced damaged" } else { "copied" },
+                    name.to_string_lossy(),
+                    mb(len)
+                ));
+                copied += 1;
+                bytes += len;
+            }
+        }
+    }
+    Ok((copied, bytes))
+}
+
 /// Finds the chosen map and mod and links all workshop content into the
 /// server folder.
 pub fn prepare_content(env: &Env, log: &dyn Fn(&str)) -> Result<Selection> {
@@ -313,6 +378,7 @@ pub fn run_setup(env: &Env, opts: SetupOptions, log: &dyn Fn(&str)) -> Result<()
     ensure_server_files(env, opts, log)?;
     ensure_client(env, opts, log)?;
     copy_zombies_files(env, opts, log)?;
+    ensure_map_sounds(env, log)?;
     let sel = prepare_content(env, log)?;
     let damaged = damaged_files(env, Some(&map_file(env, &sel)));
     if !damaged.is_empty() {

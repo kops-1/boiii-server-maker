@@ -48,6 +48,20 @@ pub fn apply_style(ctx: &egui::Context) {
         fonts.font_data.insert("consolas".into(), egui::FontData::from_owned(bytes));
         fonts.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "consolas".into());
     }
+    // Arabic letters (the Arabic window language, or Arabic in names and the
+    // log): Segoe UI has them; Tahoma is the fallback if Segoe is missing.
+    let arabic = if fonts.font_data.contains_key("segoe") {
+        Some("segoe")
+    } else if let Some(bytes) = system_font("tahoma.ttf") {
+        fonts.font_data.insert("tahoma".into(), egui::FontData::from_owned(bytes));
+        fonts.families.entry(egui::FontFamily::Proportional).or_default().push("tahoma".into());
+        Some("tahoma")
+    } else {
+        None
+    };
+    if let Some(name) = arabic {
+        fonts.families.entry(egui::FontFamily::Monospace).or_default().push(name.into());
+    }
     ctx.set_fonts(fonts);
 
     let mut v = egui::Visuals::dark();

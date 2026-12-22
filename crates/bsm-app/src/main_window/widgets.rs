@@ -1,5 +1,6 @@
 //! Small building blocks shared by the pages: cards, switches, buttons.
 
+use crate::i18n::shape;
 use crate::theme::{ACCENT, CARD, LINE, MUTED};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke};
 
@@ -20,9 +21,43 @@ pub fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(12.0);
 }
 
-/// Secondary text: hints and explanations.
+/// Secondary text: hints and explanations. May wrap; see [`paragraph`].
 pub fn muted(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).color(MUTED).size(13.5));
+    paragraph(ui, text, 13.5, MUTED);
+}
+
+/// A text that may wrap. Arabic text (from `i18n::tl`, still unshaped) is
+/// broken into lines here, each shaped and drawn right to left, because
+/// egui would wrap it from the wrong end.
+pub fn paragraph(ui: &mut egui::Ui, text: &str, size: f32, color: Color32) {
+    if !shape::has_logical_arabic(text) {
+        ui.label(RichText::new(text).color(color).size(size));
+        return;
+    }
+    let font = egui::FontId::proportional(size);
+    let width = ui.available_width().max(80.0);
+    let measure = |ui: &egui::Ui, line: &str| {
+        ui.fonts(|f| f.layout_no_wrap(shape::visual(line), font.clone(), color).size().x)
+    };
+    for source_line in text.split('\n') {
+        let mut line = String::new();
+        let mut lines = Vec::new();
+        for word in source_line.split(' ') {
+            let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && measure(ui, &candidate) > width {
+                lines.push(std::mem::take(&mut line));
+                line = word.to_string();
+            } else {
+                line = candidate;
+            }
+        }
+        lines.push(line);
+        for line in lines {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.label(RichText::new(shape::visual(&line)).color(color).size(size));
+            });
+        }
+    }
 }
 
 /// A filled call-to-action button. Returns true when clicked.
@@ -64,7 +99,7 @@ pub fn switch_row(ui: &mut egui::Ui, on: &mut bool, title: &str, hint: &str) {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(RichText::new(title).size(15.0));
             if !hint.is_empty() {
-                ui.label(RichText::new(hint).color(MUTED).size(13.0));
+                paragraph(ui, hint, 13.0, MUTED);
             }
         });
     });

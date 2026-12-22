@@ -33,6 +33,13 @@ bsm_selftest()
     }
     SetDvar("bsm_t_stage", "bot_ready");
     mode = GetDvarInt("bsm_selftest");
+    if (mode == 5)
+    {
+        // The in-game options: saves, chat commands, live commands, countdown.
+        bsm_selftest_ingame(bot);
+        SetDvar("bsm_t_stage", "finished");
+        return;
+    }
     if (mode == 2)
     {
         // Idle: the bot does nothing; only its state is sampled.
@@ -514,4 +521,60 @@ bsm_selftest_slots()
     c = self ActionSlotThreeButtonPressed();
     d = self ActionSlotFourButtonPressed();
     self.bsm_t_ok = true;
+}
+
+// Mode 5: runs the save, chat and live-command functions of the menu script
+// on the bot and reports each result in a bsm_t_* dvar.
+bsm_selftest_ingame(bot)
+{
+    // Chat lines -> command and slot ("" = bad slot, "-" = not a command).
+    result = "";
+    lines = [];
+    lines[0] = "!save 2";
+    lines[1] = "!LOAD";
+    lines[2] = "!save 9";
+    lines[3] = "hello";
+    lines[4] = "!load 3 now";
+    foreach (line in lines)
+    {
+        command = bsm_chat_command(line);
+        if (isdefined(command))
+        {
+            result = result + command.name + ":" + command.slot + " ";
+        }
+        else
+        {
+            result = result + "- ";
+        }
+    }
+    SetDvar("bsm_t_chat", result);
+
+    // A save by a player, announced to everyone.
+    ok = bsm_save_announced("2", bot);
+    SetDvar("bsm_t_save2", ok + "," + fileexists("servermaker/save_2.txt"));
+
+    // The same through the chat notify BOIII sends.
+    if (fileexists("servermaker/save_1.txt"))
+    {
+        removefile("servermaker/save_1.txt");
+    }
+    bot notify("chat", "!save 1");
+    wait 1;
+    SetDvar("bsm_t_chatsave", fileexists("servermaker/save_1.txt"));
+
+    // The command file: newest number, an incomplete file, and a run with acks.
+    text = "BSMCMD;1\n5;say;Self-test line\n6;save;auto\n7;bogus;x\nend\n";
+    incomplete = bsm_live_lines("BSMCMD;1\n5;say;x\n");
+    last = bsm_live_run(text, 5);
+    SetDvar("bsm_t_live", bsm_live_newest(text) + "," + isdefined(incomplete) + "," + last + "," + fileexists("servermaker/save_auto.txt"));
+    SetDvar("bsm_t_ack", readfile("servermaker/ack.txt"));
+    // Leave no ack behind that would answer the app's own commands.
+    writefile("servermaker/ack.txt", "0;ok");
+
+    // The countdown shows and counts.
+    level thread bsm_countdown(2);
+    wait 1;
+    SetDvar("bsm_t_countdown", isdefined(level.bsm_countdown_value));
+    wait 5;
+    SetDvar("bsm_t_status", fileexists("servermaker/status.txt"));
 }

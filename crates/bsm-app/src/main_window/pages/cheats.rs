@@ -1,6 +1,7 @@
 //! Cheats tab: the in-game mod menu and switches that apply to every player.
 
 use crate::actions::Action;
+use crate::i18n::{t, tl};
 use crate::theme::*;
 use crate::widgets::{card, muted, switch_row};
 use crate::App;
@@ -35,15 +36,15 @@ impl App {
         if self.running() {
             self.restart_banner(ui, actions);
         }
-        card(ui, "In-game mod menu", |ui| self.mod_menu_card(ui, actions));
-        card(ui, "For every player, from the start", |ui| self.everyone_card(ui));
+        card(ui, &t("In-game mod menu"), |ui| self.mod_menu_card(ui, actions));
+        card(ui, &t("For every player, from the start"), |ui| self.everyone_card(ui));
         if !self.settings.any_script_option() {
-            muted(ui, ALL_OFF);
+            muted(ui, &tl(ALL_OFF));
         }
     }
 
-    /// Cheats are read when the server starts, so a running server needs a restart.
-    fn restart_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+    /// Options read when the server starts, so a running server needs a restart.
+    pub(super) fn restart_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         egui::Frame::none()
             .fill(WARN_BANNER)
             .rounding(Rounding::same(10.0))
@@ -51,9 +52,9 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let text = "The server is running. Changes here apply after a restart.";
+                    let text = t("The server is running. Changes here apply after a restart.");
                     ui.label(RichText::new(text).color(WARN));
-                    let restart = egui::Button::new("Restart server");
+                    let restart = egui::Button::new(t("Restart server"));
                     if ui.add_enabled(self.busy.is_none(), restart).clicked() {
                         actions.push(Action::Restart);
                     }
@@ -64,20 +65,25 @@ impl App {
 
     fn mod_menu_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let settings = &mut self.settings;
-        switch_row(ui, &mut settings.menu, "Mod menu", "Open it in the game: hold AIM and press MELEE.");
+        switch_row(
+            ui,
+            &mut settings.menu,
+            &t("Mod menu"),
+            &tl("Open it in the game: hold AIM and press MELEE."),
+        );
         if !settings.menu {
             return;
         }
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label("Only for");
+            ui.label(t("Only for"));
             let players = egui::TextEdit::singleline(&mut settings.menu_players)
                 .desired_width(280.0)
-                .hint_text("everyone");
+                .hint_text(t("everyone"));
             ui.add(players);
         });
-        muted(ui, MENU_PLAYERS_HINT);
+        muted(ui, &tl(MENU_PLAYERS_HINT));
         ui.add_space(6.0);
 
         egui::Frame::none()
@@ -86,40 +92,60 @@ impl App {
             .inner_margin(egui::Margin::same(12.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(MENU_CONTROLS).monospace().size(13.0));
-                ui.label(RichText::new(MENU_KEYS).monospace().size(13.0));
+                ui.label(RichText::new(t(MENU_CONTROLS)).monospace().size(13.0));
+                ui.label(RichText::new(t(MENU_KEYS)).monospace().size(13.0));
                 ui.horizontal(|ui| {
-                    if ui.button("Copy arrow-key command").clicked() {
+                    if ui.button(t("Copy arrow-key command")).clicked() {
                         let command = net::ARROW_KEYS_COMMAND.to_string();
                         actions.push(Action::Copy(command, "Arrow-key command"));
                     }
-                    muted(ui, ARROW_KEYS_HINT);
+                    muted(ui, &tl(ARROW_KEYS_HINT));
                 });
                 ui.add_space(4.0);
-                muted(ui, MENU_FEATURES);
+                muted(ui, &tl(MENU_FEATURES));
             });
     }
 
     fn everyone_card(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
-        muted(ui, "These work without the menu.");
+        muted(ui, &tl("These work without the menu."));
         ui.add_space(2.0);
         ui.columns(2, |columns| {
             let [left, right] = columns else { return };
-            switch_row(left, &mut s.god_all, "God mode", "Nobody takes damage.");
-            switch_row(left, &mut s.ammo_all, "Infinite ammo", "Weapons and grenades never run out.");
-            switch_row(left, &mut s.start_perks, "All perks", "Everyone starts with every perk of the map.");
-            switch_row(right, &mut s.instakill_all, "Insta-kill", "Zombies die in one hit, all game.");
-            switch_row(right, &mut s.double_points, "Double points", "All game.");
-            switch_row(right, &mut s.keep_perks, "Keep perks", "Perks stay when a player goes down.");
+            switch_row(left, &mut s.god_all, &t("God mode"), &tl("Nobody takes damage."));
+            switch_row(
+                left,
+                &mut s.ammo_all,
+                &t("Infinite ammo"),
+                &tl("Weapons and grenades never run out."),
+            );
+            switch_row(
+                left,
+                &mut s.start_perks,
+                &t("All perks"),
+                &tl("Everyone starts with every perk of the map."),
+            );
+            switch_row(
+                right,
+                &mut s.instakill_all,
+                &t("Insta-kill"),
+                &tl("Zombies die in one hit, all game."),
+            );
+            switch_row(right, &mut s.double_points, &t("Double points"), &tl("All game."));
+            switch_row(
+                right,
+                &mut s.keep_perks,
+                &t("Keep perks"),
+                &tl("Perks stay when a player goes down."),
+            );
         });
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label("Starting points");
+            ui.label(t("Starting points"));
             ui.add(egui::DragValue::new(&mut s.start_points).range(0..=10_000_000).speed(500));
             for (label, value) in START_POINT_PRESETS {
-                if ui.selectable_label(s.start_points == value, label).clicked() {
+                if ui.selectable_label(s.start_points == value, t(label)).clicked() {
                     s.start_points = value;
                 }
             }

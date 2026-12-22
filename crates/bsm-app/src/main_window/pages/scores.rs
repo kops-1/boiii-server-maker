@@ -1,5 +1,6 @@
 //! Scores tab: the best finished games.
 
+use crate::i18n::{t, tf, tl, tlf};
 use crate::theme::*;
 use crate::widgets::{card, muted, switch_row};
 use crate::App;
@@ -26,11 +27,11 @@ fn medal(rank: usize) -> Color32 {
 
 impl App {
     pub(crate) fn scores_page(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Best games", |ui| {
-            switch_row(ui, &mut self.settings.scoreboard, "Record finished games", RECORD_HINT);
+        card(ui, &t("Best games"), |ui| {
+            switch_row(ui, &mut self.settings.scoreboard, &t("Record finished games"), &tl(RECORD_HINT));
             ui.add_space(4.0);
             if self.scores.is_empty() {
-                muted(ui, NO_GAMES_YET);
+                muted(ui, &tl(NO_GAMES_YET));
                 return;
             }
             for (index, game) in self.scores.iter().take(SHOWN_GAMES).enumerate() {
@@ -50,7 +51,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("#{rank}")).size(16.0).strong().color(medal(rank)));
-                    ui.label(RichText::new(format!("Round {}", game.round)).size(19.0).strong());
+                    ui.label(RichText::new(tf("Round {}", &[&game.round.to_string()])).size(19.0).strong());
                     ui.label(RichText::new(map_title).size(15.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         muted(ui, &scores::date_text(game.when));
@@ -60,9 +61,14 @@ impl App {
                     ui.horizontal(|ui| {
                         let name = egui::Label::new(RichText::new(&p.name).strong()).truncate();
                         ui.add_sized([200.0, 18.0], name);
-                        let stats = format!(
+                        let stats = tlf(
                             "{} kills   {} headshots   {} points   {} downs",
-                            p.kills, p.headshots, p.points, p.downs
+                            &[
+                                &p.kills.to_string(),
+                                &p.headshots.to_string(),
+                                &p.points.to_string(),
+                                &p.downs.to_string(),
+                            ],
                         );
                         muted(ui, &stats);
                     });

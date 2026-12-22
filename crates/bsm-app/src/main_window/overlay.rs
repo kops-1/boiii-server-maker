@@ -1,7 +1,8 @@
 //! Things drawn on top of the page: the question/notice dialog and the toast.
 
-use crate::theme::{ACCENT, FIELD, HIGHLIGHT};
-use crate::widgets::big_button;
+use crate::i18n::t;
+use crate::theme::{ACCENT, FIELD, HIGHLIGHT, INK};
+use crate::widgets::{big_button, paragraph};
 use crate::App;
 use eframe::egui::{self, Color32, RichText, Rounding};
 use std::time::Duration;
@@ -19,7 +20,7 @@ impl App {
                     ui.allocate_rect(screen, egui::Sense::click());
                 },
             );
-            egui::Window::new(RichText::new(&d.title).size(18.0).strong())
+            egui::Window::new(RichText::new(t(&d.title)).size(18.0).strong())
                 .collapsible(false)
                 .resizable(false)
                 .order(egui::Order::Foreground)
@@ -28,15 +29,15 @@ impl App {
                 .show(ctx, |ui| {
                     ui.set_max_width(520.0);
                     egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new(&d.text).size(14.5)).wrap());
+                        paragraph(ui, &d.text, 14.5, INK);
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if big_button(ui, d.yes, ACCENT, true) {
+                        if big_button(ui, &t(d.yes), ACCENT, true) {
                             close = Some(true);
                         }
                         if let Some(no) = d.no {
-                            if big_button(ui, no, FIELD, true) {
+                            if big_button(ui, &t(no), FIELD, true) {
                                 close = Some(false);
                             }
                         }
@@ -64,7 +65,8 @@ impl App {
                             .rounding(Rounding::same(10.0))
                             .inner_margin(egui::Margin::symmetric(16.0, 10.0))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(text).color(Color32::WHITE));
+                                ui.set_max_width(420.0);
+                                paragraph(ui, text, 14.0, Color32::WHITE);
                             });
                     });
                 ctx.request_repaint_after(Duration::from_millis(300));

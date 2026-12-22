@@ -59,6 +59,66 @@ pub struct Settings {
     /// Slot to continue from at the next server start (1, 2, 3 or auto). Empty = new game.
     /// Used once: the server start clears it.
     pub continue_save: String,
+    /// Autosave every this many rounds (1 = every round).
+    pub autosave_every: u32,
+    /// Tell everyone when the game is saved (loads are always announced).
+    pub save_announce: bool,
+    /// Only the players on the mod menu list may save and load from the game chat.
+    pub save_menu_players_only: bool,
+    /// `!save 1` / `!load 1` in the game chat.
+    pub chat_saves: bool,
+
+    // Graphics tab (see `crate::visuals`).
+    /// Ask each player's game to turn the fog off (BOIII 3.1 on server and player).
+    pub fog_off: bool,
+    /// Ask each player's game not to blur the view when aiming (BOIII 3.1 as above).
+    pub dof_off: bool,
+    /// A colour grade the map has (`crate::visuals::LOOKS`). Empty = the map's normal look.
+    pub map_look: String,
+
+    // In-game tab: on-screen info and feed lines.
+    /// Zombies left this round.
+    pub hud_zombies: bool,
+    /// The player's own health.
+    pub hud_health: bool,
+    /// Time of this round and of the whole game.
+    pub hud_timers: bool,
+    /// A banner with the round number when a round starts.
+    pub hud_round: bool,
+    /// Feed lines when players join or leave.
+    pub feed_joins: bool,
+    /// Feed lines when players go down, are revived or bleed out.
+    pub feed_downs: bool,
+    /// Feed lines when a power-up drops.
+    pub feed_powerups: bool,
+    /// Look of everything shown in the game (see `crate::hud_style`).
+    pub hud_style: String,
+    /// Where the on-screen info sits: left or right.
+    pub hud_position: String,
+    /// Text size of the on-screen info: small, normal or large.
+    pub hud_size: String,
+    /// A line above the on-screen info, such as the server's name. Empty = none.
+    pub hud_title: String,
+
+    // In-game tab: announcements.
+    pub welcome_on: bool,
+    /// Shown to each player when they first spawn.
+    pub welcome_text: String,
+    pub messages_on: bool,
+    /// Shown to everyone, one after another.
+    pub messages: Vec<String>,
+    /// Minutes between two messages.
+    pub messages_minutes: u32,
+
+    // In-game tab: live actions from this app (see `crate::live`).
+    /// The script reads commands from this app (Save now, messages, countdown).
+    pub live: bool,
+    /// Seconds of "restarting in N" before this app stops or restarts the server. 0 = none.
+    pub stop_countdown: u32,
+    /// Save to the slot "auto" before this app stops or restarts the server.
+    pub save_on_stop: bool,
+    /// Language of the window: "en" or "ar".
+    pub language: String,
 }
 
 /// What a preset remembers: the game to host, not the server's identity
@@ -78,6 +138,19 @@ pub struct Preset {
     pub double_points: bool,
     pub keep_perks: bool,
     pub rotation: Vec<String>,
+    pub fog_off: bool,
+    pub dof_off: bool,
+    pub map_look: String,
+    pub hud_zombies: bool,
+    pub hud_health: bool,
+    pub hud_timers: bool,
+    pub hud_round: bool,
+    pub feed_joins: bool,
+    pub feed_downs: bool,
+    pub feed_powerups: bool,
+    pub hud_style: String,
+    pub hud_position: String,
+    pub hud_size: String,
 }
 
 impl Settings {
@@ -105,6 +178,19 @@ impl Settings {
             double_points: self.double_points,
             keep_perks: self.keep_perks,
             rotation: self.rotation.clone(),
+            fog_off: self.fog_off,
+            dof_off: self.dof_off,
+            map_look: self.map_look.clone(),
+            hud_zombies: self.hud_zombies,
+            hud_health: self.hud_health,
+            hud_timers: self.hud_timers,
+            hud_round: self.hud_round,
+            feed_joins: self.feed_joins,
+            feed_downs: self.feed_downs,
+            feed_powerups: self.feed_powerups,
+            hud_style: self.hud_style.clone(),
+            hud_position: self.hud_position.clone(),
+            hud_size: self.hud_size.clone(),
         }
     }
 
@@ -121,6 +207,22 @@ impl Settings {
         self.double_points = p.double_points;
         self.keep_perks = p.keep_perks;
         self.rotation = p.rotation.clone();
+        self.fog_off = p.fog_off;
+        self.dof_off = p.dof_off;
+        self.map_look = p.map_look.clone();
+        self.hud_zombies = p.hud_zombies;
+        self.hud_health = p.hud_health;
+        self.hud_timers = p.hud_timers;
+        self.hud_round = p.hud_round;
+        self.feed_joins = p.feed_joins;
+        self.feed_downs = p.feed_downs;
+        self.feed_powerups = p.feed_powerups;
+        // Presets saved before styles existed keep the current look.
+        if !p.hud_style.is_empty() {
+            self.hud_style = p.hud_style.clone();
+            self.hud_position = p.hud_position.clone();
+            self.hud_size = p.hud_size.clone();
+        }
         self.sanitize();
     }
 
@@ -135,6 +237,13 @@ impl Settings {
         true
     }
 }
+
+/// Largest "autosave every N rounds".
+pub const MAX_AUTOSAVE_EVERY: u32 = 50;
+/// Longest pause between two rotating messages, in minutes.
+pub const MAX_MESSAGE_MINUTES: u32 = 120;
+/// Longest "restarting in N seconds" countdown.
+pub const MAX_STOP_COUNTDOWN: u32 = 120;
 
 /// `" Ali , BOB,, "` becomes `"ali,bob"`: the form the menu script compares names with.
 pub fn normalize_players(list: &str) -> String {
@@ -169,6 +278,33 @@ impl Default for Settings {
             scoreboard: true,
             autosave: false,
             continue_save: String::new(),
+            autosave_every: 1,
+            save_announce: false,
+            save_menu_players_only: false,
+            chat_saves: false,
+            fog_off: false,
+            dof_off: false,
+            map_look: String::new(),
+            hud_zombies: false,
+            hud_health: false,
+            hud_timers: false,
+            hud_round: false,
+            feed_joins: false,
+            feed_downs: false,
+            feed_powerups: false,
+            hud_style: crate::hud_style::DEFAULT_STYLE.into(),
+            hud_position: "left".into(),
+            hud_size: "normal".into(),
+            hud_title: String::new(),
+            welcome_on: false,
+            welcome_text: String::new(),
+            messages_on: false,
+            messages: Vec::new(),
+            messages_minutes: 5,
+            live: false,
+            stop_countdown: 0,
+            save_on_stop: false,
+            language: "en".into(),
         }
     }
 }
@@ -224,6 +360,28 @@ impl Settings {
         if !crate::saves::valid_slot(self.continue_save.trim()) {
             self.continue_save.clear();
         }
+        self.autosave_every = self.autosave_every.clamp(1, MAX_AUTOSAVE_EVERY);
+        self.messages_minutes = self.messages_minutes.clamp(1, MAX_MESSAGE_MINUTES);
+        self.stop_countdown = self.stop_countdown.min(MAX_STOP_COUNTDOWN);
+        self.welcome_text = self.welcome_text.trim().to_string();
+        self.hud_title = self.hud_title.trim().to_string();
+        if self.language != "ar" {
+            self.language = "en".into();
+        }
+        if !self.map_look.is_empty() && crate::visuals::look(&self.map_look).is_none() {
+            self.map_look.clear();
+        }
+        if !crate::hud_style::valid_style(&self.hud_style) {
+            self.hud_style = crate::hud_style::DEFAULT_STYLE.into();
+        }
+        if !crate::hud_style::valid_position(&self.hud_position) {
+            self.hud_position = "left".into();
+        }
+        if !crate::hud_style::valid_size(&self.hud_size) {
+            self.hud_size = "normal".into();
+        }
+        self.messages =
+            self.messages.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
         self.rotation = self
             .rotation
             .iter()
@@ -242,8 +400,17 @@ impl Settings {
         }
     }
 
-    /// True if the menu script has anything to do.
+    /// True if any in-game script has something to do. With everything off
+    /// the server runs a normal game with no script of this tool.
     pub fn any_script_option(&self) -> bool {
+        self.menu_script_needed()
+            || self.hud_script_needed()
+            || self.visuals_script_needed()
+            || self.display_script_needed()
+    }
+
+    /// The mod menu script: menu, start options, scoreboard, saves and live commands.
+    pub fn menu_script_needed(&self) -> bool {
         self.menu
             || self.god_all
             || self.ammo_all
@@ -255,6 +422,43 @@ impl Settings {
             || self.scoreboard
             || self.autosave
             || !self.continue_save.is_empty()
+            || self.chat_saves
+            || self.live
+    }
+
+    /// The HUD script: on-screen info, feed lines and announcements.
+    pub fn hud_script_needed(&self) -> bool {
+        self.hud_zombies
+            || self.hud_health
+            || self.hud_timers
+            || self.hud_round
+            || self.feed_joins
+            || self.feed_downs
+            || self.feed_powerups
+            || !self.hud_title.trim().is_empty()
+            || self.welcome_active()
+            || self.messages_active()
+    }
+
+    /// The map-look script (a colour grade where the map has it).
+    pub fn visuals_script_needed(&self) -> bool {
+        !self.map_look.is_empty()
+    }
+
+    /// The player display script (fog, aiming blur). It only works with
+    /// BOIII 3.1 or newer (see `crate::visuals`).
+    pub fn display_script_needed(&self) -> bool {
+        self.fog_off || self.dof_off
+    }
+
+    /// The welcome message is switched on and has text.
+    pub fn welcome_active(&self) -> bool {
+        self.welcome_on && !self.welcome_text.trim().is_empty()
+    }
+
+    /// Rotating messages are switched on and there is at least one.
+    pub fn messages_active(&self) -> bool {
+        self.messages_on && self.messages.iter().any(|m| !m.trim().is_empty())
     }
 
     /// Address to hand to friends through the tunnel, if one is set and switched on.
@@ -342,6 +546,124 @@ mod tests {
         s.sanitize();
         assert_eq!(s.play_list(), vec!["zm_town".to_string(), "zm_zod".to_string()]);
         assert_eq!(s.map, "zm_town", "the server starts on the first map of the rotation");
+    }
+
+    #[test]
+    fn ingame_options_load_with_defaults_and_pick_their_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        // A settings file from before the Graphics and In-game tabs.
+        fs::write(Settings::file(dir.path()), r#"{"map": "zm_zod", "autosave": true, "scoreboard": false}"#)
+            .unwrap();
+        let s = Settings::load(dir.path());
+        assert_eq!((s.autosave, s.autosave_every, s.messages_minutes, s.stop_countdown), (true, 1, 5, 0));
+        assert!(
+            !s.fog_off && !s.dof_off && s.map_look.is_empty() && !s.hud_zombies && !s.live && !s.chat_saves
+        );
+        assert!(s.menu_script_needed() && !s.hud_script_needed() && !s.visuals_script_needed());
+
+        // Each option needs exactly its own script.
+        let off = Settings { scoreboard: false, ..Default::default() };
+        assert!(!off.any_script_option());
+        let check = |s: Settings, want: [bool; 4]| {
+            let got = [
+                s.menu_script_needed(),
+                s.hud_script_needed(),
+                s.visuals_script_needed(),
+                s.display_script_needed(),
+            ];
+            assert_eq!(got, want, "{s:?}");
+            assert_eq!(s.any_script_option(), want.contains(&true));
+        };
+        check(Settings { live: true, ..off.clone() }, [true, false, false, false]);
+        check(Settings { chat_saves: true, ..off.clone() }, [true, false, false, false]);
+        check(Settings { feed_powerups: true, ..off.clone() }, [false, true, false, false]);
+        check(Settings { map_look: "bw".into(), ..off.clone() }, [false, false, true, false]);
+        check(Settings { dof_off: true, ..off.clone() }, [false, false, false, true]);
+        check(Settings { hud_title: "My server".into(), ..off.clone() }, [false, true, false, false]);
+        // A style alone changes how things look, not what is shown.
+        check(Settings { hud_style: "neon".into(), hud_size: "large".into(), ..off.clone() }, [false; 4]);
+        check(Settings { fog_off: true, ..off.clone() }, [false, false, false, true]);
+        // A welcome message needs text, rotating messages need at least one.
+        check(Settings { welcome_on: true, ..off.clone() }, [false; 4]);
+        check(
+            Settings { welcome_on: true, welcome_text: "Hi".into(), ..off.clone() },
+            [false, true, false, false],
+        );
+        check(Settings { messages_on: true, messages: vec![" ".into()], ..off.clone() }, [false; 4]);
+        // Options that only matter with others do not install anything by themselves.
+        check(
+            Settings { save_announce: true, save_on_stop: true, stop_countdown: 30, ..off.clone() },
+            [false; 4],
+        );
+
+        // Out-of-range numbers are brought back in range, texts trimmed.
+        let mut s = Settings {
+            autosave_every: 0,
+            messages_minutes: 9999,
+            stop_countdown: 999,
+            welcome_text: "  hi  ".into(),
+            messages: vec![" a ".into(), "".into(), "b".into()],
+            ..off
+        };
+        s.sanitize();
+        assert_eq!((s.autosave_every, s.messages_minutes, s.stop_countdown), (1, MAX_MESSAGE_MINUTES, 120));
+        assert_eq!(
+            (s.hud_style.as_str(), s.hud_position.as_str(), s.hud_size.as_str()),
+            ("classic", "left", "normal")
+        );
+        let mut odd_look = Settings { map_look: "sepia".into(), ..Default::default() };
+        odd_look.sanitize();
+        assert!(odd_look.map_look.is_empty(), "an unknown look is dropped");
+        let mut odd = Settings {
+            hud_style: "rainbow".into(),
+            hud_position: "".into(),
+            hud_size: "huge".into(),
+            ..s.clone()
+        };
+        odd.sanitize();
+        assert_eq!(
+            (odd.hud_style.as_str(), odd.hud_position.as_str(), odd.hud_size.as_str()),
+            ("classic", "left", "normal")
+        );
+        assert_eq!(
+            (s.welcome_text.as_str(), s.messages.clone()),
+            ("hi", vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn presets_keep_graphics_and_hud_but_not_texts() {
+        let mut s = Settings {
+            fog_off: true,
+            map_look: "negative".into(),
+            hud_style: "gold".into(),
+            hud_title: "Title".into(),
+            hud_timers: true,
+            feed_joins: true,
+            welcome_on: true,
+            welcome_text: "Hi".into(),
+            live: true,
+            ..Default::default()
+        };
+        assert!(s.save_preset("Looks"));
+        let preset = s.presets["Looks"].clone();
+        assert!(preset.fog_off && preset.map_look == "negative" && preset.hud_timers && preset.feed_joins);
+        s.apply_preset(&Preset::default());
+        assert!(!s.fog_off && !s.hud_timers);
+        assert!(
+            s.welcome_on && s.live && s.welcome_text == "Hi",
+            "announcements and live actions are not part of a preset"
+        );
+        s.apply_preset(&preset);
+        assert!(s.fog_off && s.map_look == "negative" && s.hud_timers && s.feed_joins);
+        assert_eq!(
+            (s.hud_style.as_str(), s.hud_title.as_str()),
+            ("gold", "Title"),
+            "the title is not in a preset"
+        );
+        // A preset from before styles keeps the current style.
+        s.apply_preset(&Preset { hud_timers: true, ..Preset::default() });
+        assert_eq!(s.hud_style, "gold");
     }
 
     #[test]
