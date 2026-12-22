@@ -3,7 +3,7 @@
 
 use crate::i18n::{t, tl};
 use crate::theme::*;
-use crate::widgets::{field_label, muted};
+use crate::widgets::{example, field_label, muted, named};
 use crate::App;
 use bsm_core::hud_style::{self, Style, POSITIONS, SIZES, STYLES, TITLE_MAX};
 use bsm_core::server;
@@ -43,12 +43,11 @@ impl App {
         });
         ui.horizontal(|ui| {
             field_label(ui, &t("Title line"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.settings.hud_title)
-                    .desired_width(260.0)
-                    .char_limit(TITLE_MAX)
-                    .hint_text(t("for example the server's name")),
-            );
+            let title = egui::TextEdit::singleline(&mut self.settings.hud_title)
+                .desired_width(260.0)
+                .char_limit(TITLE_MAX)
+                .hint_text(example("for example the server's name"));
+            named(ui.add(title), "Title line");
             muted(ui, &tl("Above the on-screen info. Empty = none."));
         });
         if let Err(e) = server::hud_title_text(&self.settings.hud_title) {
@@ -91,8 +90,8 @@ impl App {
             rows.push(("Round time", "1:23"));
             rows.push(("Game time", "18:40"));
         }
-        let example = rows.is_empty();
-        if example {
+        let is_example = rows.is_empty();
+        if is_example {
             rows = vec![("Zombies left", "24"), ("Health", "100"), ("Round time", "1:23")];
         }
         let title = s.hud_title.trim();
@@ -101,7 +100,7 @@ impl App {
         let right = s.hud_position == "right";
         let left = if right { rect.right() - 14.0 - block } else { rect.left() + 14.0 };
         let top = rect.top() + 12.0;
-        let dim = if example { 0.45 } else { 1.0 };
+        let dim = if is_example { 0.45 } else { 1.0 };
         if let Some((panel, alpha)) = style.panel {
             let panel_rect = egui::Rect::from_min_size(
                 egui::pos2(left - 6.0, top - 4.0),
@@ -170,7 +169,7 @@ impl App {
             FontId::proportional(12.5),
             feed,
         );
-        if example {
+        if is_example {
             painter.text(
                 rect.right_bottom() - egui::vec2(10.0, 8.0),
                 Align2::RIGHT_BOTTOM,
@@ -186,7 +185,7 @@ impl App {
 fn style_chip(ui: &mut egui::Ui, style: &Style, selected: bool) -> egui::Response {
     let fill = if selected { HIGHLIGHT } else { FIELD };
     let stroke = if selected { Stroke::new(1.5_f32, color(style.accent, 1.0)) } else { Stroke::NONE };
-    egui::Frame::none()
+    let chip = egui::Frame::none()
         .fill(fill)
         .stroke(stroke)
         .rounding(Rounding::same(8.0))
@@ -204,7 +203,11 @@ fn style_chip(ui: &mut egui::Ui, style: &Style, selected: bool) -> egui::Respons
         })
         .response
         .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    chip.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected, style.title)
+    });
+    chip
 }
 
 /// A game colour (0..1) as an egui colour.

@@ -4,8 +4,8 @@
 use crate::actions::Action;
 use crate::i18n::{t, tf, tl, tlf};
 use crate::theme::*;
-use crate::widgets::{card, field_label, muted, paragraph, switch_row};
-use crate::App;
+use crate::widgets::*;
+use crate::{icons, App};
 use bsm_core::live::Command;
 use bsm_core::server::{self, MAX_MESSAGES, MESSAGE_MAX};
 use bsm_core::settings::{MAX_AUTOSAVE_EVERY, MAX_MESSAGE_MINUTES};
@@ -21,15 +21,12 @@ const COUNTDOWNS: [(u32, &str); 4] = [(0, "Off"), (10, "10 s"), (30, "30 s"), (6
 
 impl App {
     pub(crate) fn ingame_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        if self.running() {
-            self.restart_banner(ui, actions);
-        }
-        card(ui, &t("On screen"), |ui| self.hud_card(ui));
-        card(ui, &t("Style"), |ui| self.hud_style_card(ui));
-        card(ui, &t("Feed messages"), |ui| self.feed_card(ui));
-        card(ui, &t("Announcements"), |ui| self.announcements_card(ui));
-        card(ui, &t("Saved games"), |ui| self.save_options_card(ui));
-        card(ui, &t("Live actions"), |ui| self.live_card(ui, actions));
+        card(ui, icons::IN_GAME, "On screen", |ui| self.hud_card(ui));
+        card(ui, icons::GRAPHICS, "Style", |ui| self.hud_style_card(ui));
+        card(ui, icons::CHAT, "Feed messages", |ui| self.feed_card(ui));
+        card(ui, icons::ANNOUNCE, "Announcements", |ui| self.announcements_card(ui));
+        card(ui, icons::SAVE, "Saved games", |ui| self.save_options_card(ui));
+        card(ui, icons::SEND, "Live actions", |ui| self.live_card(ui, actions));
     }
 
     fn hud_card(&mut self, ui: &mut egui::Ui) {
@@ -95,12 +92,11 @@ impl App {
             &tl("Shown to each player when they first spawn."),
         );
         if s.welcome_on {
-            ui.add(
-                egui::TextEdit::singleline(&mut s.welcome_text)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(MESSAGE_MAX)
-                    .hint_text(t("Welcome! Type !save 1 to save the game.")),
-            );
+            let welcome = egui::TextEdit::singleline(&mut s.welcome_text)
+                .desired_width(f32::INFINITY)
+                .char_limit(MESSAGE_MAX)
+                .hint_text(example("Welcome! Type !save 1 to save the game."));
+            named(ui.add(welcome), "Welcome message");
             if !s.welcome_text.trim().is_empty() {
                 text_problem(ui, server::message_text(&s.welcome_text, "The welcome message").err());
             }
@@ -130,13 +126,14 @@ impl App {
                     t("Join our Discord: example.gg/zombies"),
                     t("No camping in the corners, please")
                 ));
-            if ui.add(edit).changed() {
+            if named(ui.add(edit), "Rotating messages, one in each line").changed() {
                 s.messages = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
             }
             text_problem(ui, server::messages_value(&s.messages).err());
             ui.horizontal(|ui| {
                 ui.label(t("Every"));
-                ui.add(egui::DragValue::new(&mut s.messages_minutes).range(1..=MAX_MESSAGE_MINUTES));
+                let minutes = egui::DragValue::new(&mut s.messages_minutes).range(1..=MAX_MESSAGE_MINUTES);
+                named(ui.add(minutes), "Minutes between two messages");
                 ui.label(t("minutes"));
             });
         }
@@ -149,12 +146,10 @@ impl App {
     fn save_options_card(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
         ui.horizontal(|ui| {
-            crate::widgets::switch(ui, &mut s.autosave);
+            switch(ui, &mut s.autosave, "Autosave");
             ui.label(RichText::new(t("Autosave every")).size(15.0));
-            ui.add_enabled(
-                s.autosave,
-                egui::DragValue::new(&mut s.autosave_every).range(1..=MAX_AUTOSAVE_EVERY),
-            );
+            let every = egui::DragValue::new(&mut s.autosave_every).range(1..=MAX_AUTOSAVE_EVERY);
+            named(ui.add_enabled(s.autosave, every), "Rounds between two autosaves");
             ui.label(RichText::new(t(if s.autosave_every == 1 { "round" } else { "rounds" })).size(15.0));
         });
         muted(ui, &tl("Saves to the slot \"auto\" when a round starts."));
@@ -219,11 +214,11 @@ impl App {
             let edit = egui::TextEdit::singleline(&mut self.live_text)
                 .desired_width(ui.available_width() - 160.0)
                 .char_limit(MESSAGE_MAX)
-                .hint_text(t("Message to all players"));
-            let response = ui.add_enabled(alive, edit);
+                .hint_text(example("Message to all players"));
+            let response = named(ui.add_enabled(alive, edit), "Message to all players");
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let valid = server::message_text(&self.live_text, "The message").is_ok();
-            let send = ui.add_enabled(ready && valid, egui::Button::new(t("Send to all players")));
+            let send = button_if(ui, ready && valid, icons::SEND, "Send to all players");
             if (send.clicked() || (enter && ready && valid)) && !self.live_text.trim().is_empty() {
                 actions.push(Action::Live(Command::Say(self.live_text.trim().to_string())));
                 self.live_text.clear();
@@ -237,7 +232,7 @@ impl App {
             for slot in ["1", "2", "3"] {
                 ui.selectable_value(&mut self.live_slot, slot.to_string(), slot);
             }
-            if ui.add_enabled(ready, egui::Button::new(t("Save now"))).clicked() {
+            if button_if(ui, ready, icons::SAVE, "Save now").clicked() {
                 actions.push(Action::Live(Command::Save(self.live_slot.clone())));
             }
             if self.live_pending {

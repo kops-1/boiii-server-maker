@@ -90,6 +90,7 @@ pub fn validate_settings(s: &Settings) -> Result<()> {
         },
         mod_item: None,
         more: Vec::new(),
+        missing: Vec::new(),
     };
     if let Some(bad) = s.rotation.iter().find(|m| !valid_map(m)) {
         return Err(Error::Other(format!("\"{bad}\" in the rotation is not a valid map name.")));
@@ -97,11 +98,22 @@ pub fn validate_settings(s: &Settings) -> Result<()> {
     if !s.mod_id.is_empty() && !s.mod_id.chars().all(|c| c.is_ascii_digit()) {
         return Err(Error::Other("The mod id must be a Steam Workshop number.".into()));
     }
-    config_text(s, &official).map(|_| ())
+    config_text(s, &official, "checking only", false).map(|_| ())
 }
 
-/// Text of the generated config.
-pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
+/// The line of the config that decides whether BOIII's server list is told.
+pub(super) fn announced_line(announced: bool) -> String {
+    format!("set sv_lanonly \"{}\"", u8::from(!announced))
+}
+
+/// Text of the generated config. `console_password` opens the server's remote
+/// console and must never be empty (see [`crate::rcon`]). `announced`: BOIII's
+/// server list is told about the server.
+pub fn config_text(s: &Settings, sel: &Selection, console_password: &str, announced: bool) -> Result<String> {
+    if console_password.is_empty() {
+        return Err(Error::other("The remote console needs a password."));
+    }
+    let console_password = cfg_quote(console_password, "The remote console password")?;
     let menu_players =
         cfg_quote(&crate::settings::normalize_players(&s.menu_players), "The list of menu players")?;
     let on = |b: bool| if b { 1 } else { 0 };
@@ -119,6 +131,7 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
     let hud_position =
         if crate::hud_style::valid_position(&s.hud_position) { &s.hud_position } else { "left" };
     let hud_size = if crate::hud_style::valid_size(&s.hud_size) { &s.hud_size } else { "normal" };
+    let rules = s.rules.config_lines()?;
     let script_options = format!(
         "set bsm_menu \"{}\"\n\
          set bsm_menu_players {menu_players}\n\
@@ -162,7 +175,7 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
         on(s.instakill_all),
         on(s.double_points),
         on(s.keep_perks),
-        on(s.scoreboard),
+        on(s.reports_finished_games()),
         on(s.autosave),
         s.autosave_every.clamp(1, crate::settings::MAX_AUTOSAVE_EVERY),
         if crate::saves::valid_slot(&s.continue_save) { s.continue_save.as_str() } else { "" },
@@ -203,7 +216,6 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
          \n\
          set com_maxclients \"{players}\"\n\
          set lobby_min_players \"1\"\n\
-         set rcon_password \"\"\n\
          set g_password {password}\n\
          set sv_privateClients \"0\"\n\
          set sv_timeout \"30\"\n\
@@ -214,7 +226,8 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
          set g_logsync \"1\"\n\
          set sv_lobby_mode \"zm\"\n\
          set sv_skip_lobby \"1\"\n\
-         set sv_lanonly \"0\"\n\
+         // 1: BOIII's server list is not told about this server.\n\
+         {announced}\n\
          \n\
          exec \"gamedata/gamesettings/zm/gamesettings_default.cfg\"\n\
          exec \"gamedata/configs/common/default_xboxlive.cfg\"\n\
@@ -227,25 +240,62 @@ pub fn config_text(s: &Settings, sel: &Selection) -> Result<String> {
          // In-game options (read by {menu_script} and the other servermaker_*.gsc scripts)\n\
          {script_options}\
          \n\
+         // House rules (read by {rules_script})\n\
+         {rules}\
+         \n\
          exec {CUSTOM_CFG_NAME}\n\
+         \n\
+         // Remote console. Never leave this empty.\n\
+         set rcon_password {console_password}\n\
          \n\
          set workshop_id \"{workshop_id}\"\n\
          set sv_maprotation \"{rotation}\"\n\
          {rest}",
+        announced = announced_line(announced),
         rotation = sel.rotation_text(),
         rest =
             sel.rotation_rest().map(|r| format!("set sv_maprotationcurrent \"{r}\"\n")).unwrap_or_default(),
-        menu_script = MENU_SCRIPT_REL.replace('\\', "/")
+        menu_script = MENU_SCRIPT_REL.replace('\\', "/"),
+        rules_script = RULES_SCRIPT_REL.replace('\\', "/")
     ))
+}
+
+pub(super) fn is_out(left_out: &[LeftOut], part: &Part) -> bool {
+    left_out.iter().any(|out| out.part == *part)
+}
+
+/// A script that this program brings, and whether an option needs it.
+pub(crate) struct OwnScript {
+    pub name: &'static str,
+    pub rel: &'static str,
+    pub text: &'static str,
+    pub part: Part,
+    pub wanted: bool,
+}
+
+pub(crate) fn own_scripts(s: &Settings) -> [OwnScript; 8] {
+    let script = |name, rel, text, part: Part| OwnScript { name, rel, text, wanted: part.wanted(s), part };
+    [
+        script("Mod menu script", MENU_SCRIPT_REL, MENU_SCRIPT, Part::Menu),
+        script("In-game info script", HUD_SCRIPT_REL, HUD_SCRIPT, Part::Hud),
+        script("Map look script", VISUALS_SCRIPT_REL, VISUALS_SCRIPT, Part::Visuals),
+        script("Player display script", DISPLAY_SCRIPT_REL, DISPLAY_SCRIPT, Part::Display),
+        script("House rules script", RULES_SCRIPT_REL, RULES_SCRIPT, Part::Rules),
+        script("Script for more than 4 players", PLAYERS_SCRIPT_REL, PLAYERS_SCRIPT, Part::Players),
+        script("The same for single maps", PLAYERS_MAPS_SCRIPT_REL, PLAYERS_MAPS_SCRIPT, Part::Players),
+        script("The same for Shangri-La", PLAYERS_TEMPLE_SCRIPT_REL, PLAYERS_TEMPLE_SCRIPT, Part::Players),
+    ]
 }
 
 /// Writes or removes this tool's scripts in the server folder.
 ///
 /// * The lobby script is written only when the folder has none.
-/// * Each in-game script is there exactly while one of its options is on, so
-///   with everything off a normal game runs without any extra script.
-/// * The fog script needs BOIII 3.1 in the server folder; with an older
-///   `boiii.exe` it would not compile, so it is left out.
+/// * Each of our own scripts is there exactly while one of its options is on,
+///   so with everything off a normal game runs without any extra script.
+/// * The display script needs BOIII 3.1 in the server folder; with an older
+///   `boiii.exe` it would not compile, so it is not put there.
+/// * The script mods that are switched on are put next to them.
+/// * Nothing of what is left out for now, because it ended a map.
 pub fn install_scripts(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
     let lobby = env.server_dir.join(LOBBY_SCRIPT_REL);
     if !lobby.exists() || wiped_text(&lobby) {
@@ -255,44 +305,44 @@ pub fn install_scripts(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
         io_ctx(fs::write(&lobby, LOBBY_SCRIPT), "write", &lobby)?;
         log("Lobby script added (lets the server load the chosen map directly).");
     }
-
-    let s = &env.settings;
-    let mut display = s.display_script_needed();
-    if display && !player_dvars_supported(env) {
-        display = false;
-        log(&format!(
-            "Fog off and no aiming blur need BOIII {} or newer in the server folder (found {}); left out.",
-            crate::boiii::CLIENT_DVARS,
-            server_boiii_text(env)
-        ));
-    }
-    let scripts = [
-        (MENU_SCRIPT_REL, MENU_SCRIPT, s.menu_script_needed(), "Mod menu script"),
-        (HUD_SCRIPT_REL, HUD_SCRIPT, s.hud_script_needed(), "In-game info script"),
-        (VISUALS_SCRIPT_REL, VISUALS_SCRIPT, s.visuals_script_needed(), "Map look script"),
-        (DISPLAY_SCRIPT_REL, DISPLAY_SCRIPT, display, "Player display script"),
-    ];
     // An earlier name of the display script.
     let old = env.server_dir.join(r"boiii\custom_scripts\zm\servermaker_fog.gsc");
     if old.exists() {
         io_ctx(fs::remove_file(&old), "remove", &old)?;
     }
-    for (rel, text, needed, what) in scripts {
+    left_out::forget_mods(&env.data_dir, |name| !env.settings.script_mods.iter().any(|on| on == name))?;
+    let left_out = left_out::list(&env.data_dir, &env.settings);
+    for out in left_out::describe(&left_out) {
+        log(&out);
+    }
+    for OwnScript { name, rel, text, part, wanted } in own_scripts(&env.settings) {
         let path = env.server_dir.join(rel);
-        if needed {
+        let too_old = part == Part::Display && wanted && !player_dvars_supported(env);
+        if too_old {
+            log(&format!(
+                "Fog off and no aiming blur need BOIII {} or newer in the server folder (found {}); left out.",
+                crate::boiii::CLIENT_DVARS,
+                server_boiii_text(env)
+            ));
+        }
+        if wanted && !too_old && !is_out(&left_out, &part) {
             if fs::read_to_string(&path).unwrap_or_default() != text {
                 if let Some(parent) = path.parent() {
                     io_ctx(fs::create_dir_all(parent), "create", parent)?;
                 }
                 io_ctx(fs::write(&path, text), "write", &path)?;
             }
-            log(&format!("{what} in place: {}", path.display()));
+            log(&format!("{name} in place: {}", path.display()));
         } else if path.exists() {
             io_ctx(fs::remove_file(&path), "remove", &path)?;
-            log(&format!("{what} removed (its options are off)."));
+            // The folder of the map, if nothing else is in it.
+            if let Some(parent) = path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+            log(&format!("{name} removed ({}).", if wanted { "left out" } else { "nothing needs it" }));
         }
     }
-    Ok(())
+    crate::script_mods::install(env, log)
 }
 
 /// True if the server's `boiii.exe` can set dvars on players' games (fog off, aiming blur).

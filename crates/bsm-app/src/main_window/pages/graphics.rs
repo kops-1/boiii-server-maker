@@ -1,11 +1,10 @@
 //! Graphics tab: changes to how the game looks that every player sees
 //! without installing anything.
 
-use crate::actions::Action;
 use crate::i18n::{t, tl, tlf};
 use crate::theme::*;
 use crate::widgets::{card, muted, paragraph, switch_row};
-use crate::App;
+use crate::{icons, App};
 use bsm_core::boiii;
 use bsm_core::content::OFFICIAL_MAPS;
 use bsm_core::visuals::{self, Support, LOOKS};
@@ -27,15 +26,12 @@ player's own PC; a server cannot switch them, so they are not offered. Players s
 and brightness in the game's own Options menu.";
 
 impl App {
-    pub(crate) fn graphics_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        if self.running() {
-            self.restart_banner(ui, actions);
-        }
+    pub(crate) fn graphics_page(&mut self, ui: &mut egui::Ui) {
         muted(ui, &tl(INTRO));
         ui.add_space(8.0);
-        card(ui, &t("Map look"), |ui| self.look_card(ui));
-        card(ui, &t("Player display"), |ui| self.display_card(ui));
-        card(ui, &t("Not possible from a server"), |ui| muted(ui, &tl(NOT_POSSIBLE)));
+        card(ui, icons::GRAPHICS, "Map look", |ui| self.look_card(ui));
+        card(ui, icons::IN_GAME, "Player display", |ui| self.display_card(ui));
+        card(ui, icons::INFO, "Not possible from a server", |ui| muted(ui, &tl(NOT_POSSIBLE)));
     }
 
     fn display_card(&mut self, ui: &mut egui::Ui) {

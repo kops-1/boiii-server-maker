@@ -2,38 +2,18 @@
 
 pub const AR: &[(&str, &str)] = &[
     // Cheats: shared banner
-    ("The server is running. Changes here apply after a restart.", "الخادم يعمل. تُطبَّق التغييرات هنا بعد إعادة التشغيل."),
+    ("Your changes wait for a restart of the server.", "تغييراتك تنتظر إعادة تشغيل الخادم."),
     ("Restart server", "إعادة تشغيل الخادم"),
     // Cheats: mod menu
-    ("In-game mod menu", "قائمة المود داخل اللعبة"),
+    ("Mod menu in the game", "قائمة المود داخل اللعبة"),
     ("Mod menu", "قائمة المود"),
     ("Open it in the game: hold AIM and press MELEE.", "افتحها في اللعبة: اضغط مع الاستمرار على AIM ثم اضغط MELEE."),
     ("Only for", "فقط لـ"),
     ("everyone", "الجميع"),
-    (
-        "Player names separated by commas. Leave empty and every player on the server can open the menu.",
-        "أسماء اللاعبين مفصولة بفواصل. اتركه فارغاً ليتمكن كل لاعب في الخادم من فتح القائمة.",
-    ),
-    (
-        "FIRE = down     AIM = up     USE = select     MELEE = back     AIM + MELEE = close",
-        "FIRE = لأسفل     AIM = لأعلى     USE = اختيار     MELEE = رجوع     AIM + MELEE = إغلاق",
-    ),
-    (
-        "D-pad or keys 1 2 = up / down     4 = select     3 = back",
-        "أزرار الاتجاه أو المفتاحان 1 2 = لأعلى / لأسفل     4 = اختيار     3 = رجوع",
-    ),
     ("Copy arrow-key command", "نسخ أمر مفاتيح الأسهم"),
     (
         "To use the arrow keys: paste it once into the game console (~). Each player does this once.",
         "لاستخدام مفاتيح الأسهم: الصق الأمر مرة واحدة في وحدة تحكم اللعبة (~). يفعل كل لاعب ذلك مرة واحدة.",
-    ),
-    (
-        "Player: god mode, infinite ammo, auto revive, invisible, run speed, fly, teleport, save and return to a position.\nWeapons: give any weapon of the map, Pack-a-Punch one or all, max ammo, no spread.\nZombies: kill all, insta-kill, freeze, speed, bring to crosshair, stop spawning.\nAlso: points, perks, power-ups, rounds, power and doors, low gravity, and actions on everyone or one player.",
-        "اللاعب: وضع الإله، ذخيرة لا نهائية، إنعاش تلقائي، إخفاء، سرعة الجري، الطيران، الانتقال الفوري، حفظ موقع والعودة إليه.\nالأسلحة: إعطاء أي سلاح في الخريطة، Pack-a-Punch لسلاح واحد أو للجميع، أقصى ذخيرة، بدون انتشار.\nالزومبي: قتل الجميع، قتل فوري، تجميد، السرعة، جلبهم إلى مركز التصويب، إيقاف الظهور.\nأيضاً: النقاط، الامتيازات، الإمدادات، الجولات، الكهرباء والأبواب، الجاذبية المنخفضة، وإجراءات على الجميع أو على لاعب واحد.",
-    ),
-    (
-        "Everything is off: the server runs a normal game and no extra script is placed in the server folder.",
-        "كل شيء متوقف: يشغّل الخادم لعبة عادية ولا يُوضع أي سكربت إضافي في مجلد الخادم.",
     ),
     // Cheats: every player
     ("For every player, from the start", "لكل اللاعبين، منذ البداية"),
