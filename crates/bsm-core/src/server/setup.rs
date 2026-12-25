@@ -352,12 +352,14 @@ const ZM_COMMON_SOUNDS: [&str; 3] = ["zm_common", "zm_levelcommon", "zm_patch"];
 /// common banks; a map whose banks are missing stops loading with "sound bank
 /// ... failed to load". This copies the game's banks for the maps the server
 /// plays (and the common ones) when they are missing or zero-filled there.
-/// When `snd` is a link to the game's folder there is nothing to do.
+/// When `snd` is a link, nothing is copied into the folder it leads to: if
+/// banks are missing there, the link is made to lead to the game's folder.
 pub fn ensure_map_sounds(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
     let Some(game) = &env.game_dir else { return Ok(()) };
     let src = game.join("zone").join("snd");
     let dst = env.zone_dir().join("snd");
-    if !src.is_dir() || !dst.is_dir() || fsutil::is_reparse_point(&dst) {
+    let linked = fsutil::is_reparse_point(&dst);
+    if !src.is_dir() || !(linked || dst.is_dir()) {
         return Ok(());
     }
     let mut wanted: Vec<String> = ZM_COMMON_SOUNDS.iter().map(|s| s.to_string()).collect();
@@ -366,11 +368,58 @@ pub fn ensure_map_sounds(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
         wanted.push(format!("{map}_patch"));
         wanted.push(map);
     }
+    if linked {
+        return if lacks_sounds(&src, &dst, &wanted) { relink_sounds(&src, &dst, log) } else { Ok(()) };
+    }
     let (copied, bytes) = copy_zm_sounds(&src, &dst, &wanted, log)?;
     if copied > 0 {
         log(&format!("Zombies sound files: {copied} copied ({}).", fsutil::size_text(bytes)));
     }
     Ok(())
+}
+
+/// Whether a bank in `src` (and its language folders) that is in `wanted` is
+/// missing or zero-filled in `dst`.
+fn lacks_sounds(src: &Path, dst: &Path, wanted: &[String]) -> bool {
+    fs::read_dir(src).into_iter().flatten().flatten().any(|entry| {
+        let Ok(kind) = entry.file_type() else { return false };
+        let (from, to) = (entry.path(), dst.join(entry.file_name()));
+        if kind.is_dir() {
+            return lacks_sounds(&from, &to, wanted);
+        }
+        kind.is_file()
+            && is_wanted_bank(&entry.file_name(), wanted)
+            && (!to.is_file() || (fsutil::looks_zeroed(&to) && !fsutil::looks_zeroed(&from)))
+    })
+}
+
+/// Makes the link `dst` lead to `src`. It can still lead to a copy of the
+/// game that was used before and has only some of the banks. That folder is
+/// left as it is; only the link to it is removed.
+fn relink_sounds(src: &Path, dst: &Path, log: &dyn Fn(&str)) -> Result<()> {
+    let before = fsutil::link_target(dst);
+    io_ctx(fs::remove_dir(dst), "remove the old link", dst)?;
+    match fsutil::make_junction(src, dst) {
+        Ok(()) => log(&format!(
+            "The server's sound folder was a link to {}, where sounds of the map are missing. It leads to {} now.",
+            before.as_deref().unwrap_or(Path::new("another folder")).display(),
+            src.display()
+        )),
+        Err(e) => {
+            if let Some(before) = before {
+                let _ = fsutil::make_junction(&before, dst);
+            }
+            log(&format!("  note: could not link the sound folder ({e})."));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the name of a sound file before its first dot is in `wanted`.
+fn is_wanted_bank(name: &std::ffi::OsStr, wanted: &[String]) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    let bank = name.split('.').next().unwrap_or("");
+    wanted.iter().any(|w| w == bank)
 }
 
 /// Copies the banks in `src` (and its language folders) whose name before the
@@ -383,13 +432,11 @@ fn copy_zm_sounds(src: &Path, dst: &Path, wanted: &[String], log: &dyn Fn(&str))
         let name = entry.file_name();
         let from = entry.path();
         let to = dst.join(&name);
-        let lower = name.to_string_lossy().to_ascii_lowercase();
-        let bank = lower.split('.').next().unwrap_or("");
         if kind.is_dir() {
             let (c, b) = copy_zm_sounds(&from, &to, wanted, log)?;
             copied += c;
             bytes += b;
-        } else if kind.is_file() && wanted.iter().any(|w| w == bank) {
+        } else if kind.is_file() && is_wanted_bank(&name, wanted) {
             let present = to.is_file();
             if present && !fsutil::looks_zeroed(&to) {
                 continue;

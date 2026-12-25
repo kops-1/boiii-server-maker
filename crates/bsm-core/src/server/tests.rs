@@ -130,6 +130,58 @@ fn map_sound_banks_reach_a_server_with_its_own_sound_folder() {
 }
 
 #[test]
+fn a_sound_link_to_a_copy_of_the_game_without_the_banks_is_made_again() {
+    let f = fake(true, true, true);
+    let bank = |snd: &Path, name: &str| {
+        fs::create_dir_all(snd.join("en")).unwrap();
+        fs::write(snd.join("en").join(name), format!("bank {name}")).unwrap();
+    };
+    let game_snd = f.game.join("zone").join("snd");
+    bank(&game_snd, "zm_zod_patch.en.sabs");
+    // Used before, and still there, but only with the sounds of another map.
+    let old_snd = f.data.join("old game").join("zone").join("snd");
+    bank(&old_snd, "zm_stalingrad_patch.en.sabs");
+
+    let env = env_of(&f, plain());
+    run_setup(&env, no_download(), &|_| {}).unwrap();
+    let snd = env.zone_dir().join("snd");
+    let lead_to = |target: &Path| {
+        fs::remove_dir(&snd).unwrap();
+        fsutil::make_junction(target, &snd).unwrap();
+    };
+    let leads_to = || norm(&fsutil::link_target(&snd).unwrap());
+    lead_to(&old_snd);
+
+    let lines = RefCell::new(Vec::<String>::new());
+    ensure_map_sounds(&env, &|l| lines.borrow_mut().push(l.to_string())).unwrap();
+    assert_eq!(leads_to(), norm(&game_snd));
+    assert!(snd.join("en").join("zm_zod_patch.en.sabs").is_file());
+    assert_eq!(lines.borrow().len(), 1, "{:?}", lines.borrow());
+    // Only the link went: the old folder has what it had, and nothing more.
+    assert!(old_snd.join("en").join("zm_stalingrad_patch.en.sabs").is_file());
+    assert!(!old_snd.join("en").join("zm_zod_patch.en.sabs").exists());
+
+    // Once is enough.
+    lines.borrow_mut().clear();
+    ensure_map_sounds(&env, &|l| lines.borrow_mut().push(l.to_string())).unwrap();
+    assert!(lines.borrow().is_empty(), "{:?}", lines.borrow());
+
+    // A link to another folder that has all the banks stays.
+    bank(&old_snd, "zm_zod_patch.en.sabs");
+    lead_to(&old_snd);
+    ensure_map_sounds(&env, &|_| {}).unwrap();
+    assert_eq!(leads_to(), norm(&old_snd));
+}
+
+/// The game takes what follows a semicolon for a command, in a comment too.
+#[test]
+fn comments_in_the_config_have_no_semicolon() {
+    let cfg = config_text(&Settings::default(), &official("zm_zod"), "pw", false).unwrap();
+    let bad: Vec<_> = cfg.lines().filter(|l| l.starts_with("//") && l.contains(';')).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+#[test]
 fn a_setup_that_was_cut_off_is_finished_by_the_next_one() {
     let f = fake(true, true, true);
     let big: Vec<u8> = (0..900_000u32).map(|i| (i % 251) as u8 + 1).collect();

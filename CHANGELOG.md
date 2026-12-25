@@ -91,6 +91,8 @@
 - Esc on the question "Close now?", while something is still being done, closed the window and stopped the job halfway. It keeps the window open now.
 - Enter in the map gallery always took the first map, also when another one was selected with the Tab key.
 - Workshop links that point to a folder that is gone are replaced.
+- **"Sound bank ... failed to load" after changing to another copy of the game.** The server's sound folder can be a link to the game. When it led to a copy that was used before and is still there, but without the sounds of the map, the map ended at every start and "Go public" could not finish. The link now leads to the game that is in use.
+- The server no longer says `Unknown command "it"` when it reads its configuration.
 - A map chosen by hand wins over a rotation that starts with another map.
 - A rotation moves on with the scoreboard switched off, skips a map that does not start or is not on this PC any more, and tries again when no map starts. A map that crashes the server twice gives way to the next one.
 - Invites no longer name the address of a virtual adapter (WSL, Hyper-V, VMware, VirtualBox, Docker).
