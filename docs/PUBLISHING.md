@@ -10,7 +10,7 @@ For [kops-1/boiii-server-maker](https://github.com/kops-1/boiii-server-maker). T
 ## 1. Rehearse
 
 1. Merge everything for the release into `main`. **Windows CI** and **Dependencies** must be green.
-2. **Actions > Release draft > Run workflow**, on `main`. It builds the installer and the portable zip, installs, updates from 0.51.0 and removes them, and checks the dependencies. It creates no release. The files are under **Artifacts** of the run (`packages`).
+2. **Actions > Release draft > Run workflow**, on `main`. It builds the installer and the portable zip, installs, updates from 0.51.0 and removes them, and checks the dependencies. It creates no release. The files are under **Artifacts** of the run (`packages`, and `gateway-packages` with the gateway for people who run one).
 3. Try these files on a real PC, with a real server: see [testing notes](TESTING.md). Write down there what was tried, on which Windows and BOIII, and what was not.
 
 ## 2. Raise the version
@@ -29,7 +29,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-The **Release draft** workflow stops if the tag, `Cargo.toml`, `README.md` and `CHANGELOG.md` do not name the same version. Then it runs all checks again, and prepares a draft with exactly the files that passed: the installer, the portable zip and `SHA256SUMS.txt`. It also records at GitHub where they were built.
+The **Release draft** workflow stops if the tag, `Cargo.toml`, `README.md` and `CHANGELOG.md` do not name the same version. Then it runs all checks again, and prepares a draft with exactly the files that passed: the installer, the portable zip, the gateway (`bsm-gateway.zip` and `bsm-gateway-linux-x86_64`) and `SHA256SUMS.txt`. It also records at GitHub where they were built.
 
 If it fails, nothing is public. Repair it on `main`, and move the tag: `git tag -f v1.0.0`, `git push -f origin v1.0.0`. Never move the tag of a release that is public; raise the version instead.
 
@@ -38,11 +38,15 @@ If it fails, nothing is public. Repair it on `main`, and move the tag: `git tag 
 1. Download the files from the draft and check them:
 
    ```powershell
-   Get-FileHash .\BoiiiServerMakerSetup.exe, .\BoiiiServerMaker-portable.zip
+   Get-FileHash .\BoiiiServerMakerSetup.exe, .\BoiiiServerMaker-portable.zip, .\bsm-gateway.zip, .\bsm-gateway-linux-x86_64
    Get-Content .\SHA256SUMS.txt
    gh attestation verify .\BoiiiServerMakerSetup.exe --repo kops-1/boiii-server-maker
    gh attestation verify .\BoiiiServerMaker-portable.zip --repo kops-1/boiii-server-maker
+   gh attestation verify .\bsm-gateway.zip --repo kops-1/boiii-server-maker
+   gh attestation verify .\bsm-gateway-linux-x86_64 --repo kops-1/boiii-server-maker
    ```
+
+   The two gateway files are for whoever offers a gateway, not for players. CI built and checked them, but the Linux one has not run on a real server until somebody runs it on one: do that once, with `chmod +x bsm-gateway-linux-x86_64` and `./bsm-gateway-linux-x86_64 init-community 203.0.113.10:41000 27017` in an empty folder.
 
 2. Install them once more on a real PC. The build machine has no graphics card, so it does not prove that the main window opens.
 3. Write the notes: what is new, the known limits, and what was not tried in a real game. Do not promise what [testing notes](TESTING.md) do not show, such as public play on mobile data.
@@ -58,7 +62,7 @@ Press **Publish release**, with **Set as the latest release** on and **Set as a 
 (Invoke-RestMethod https://api.github.com/repos/kops-1/boiii-server-maker/releases/latest).tag_name
 ```
 
-It must say `v1.0.0`. The app shows a new version within a day, and `bsm update` at once. Download both files from the public page once more and compare them with `SHA256SUMS.txt`.
+It must say `v1.0.0`. The app shows a new version within a day, and `bsm update` at once. Download the files from the public page once more and compare them with `SHA256SUMS.txt`.
 
 If the project moves, change `repository` in `Cargo.toml`: the app looks for new versions there. Versions that are out already go on asking the old address.
 

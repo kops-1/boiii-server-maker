@@ -63,9 +63,50 @@ impl App {
     pub(crate) fn friends_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         card(ui, icons::MAIL, "Invite", |ui| self.invite_card(ui, actions));
         card(ui, icons::PUBLIC, "Play over the internet", |ui| self.public_card(ui, actions));
+        card(ui, icons::TUNNEL, "4G/5G gateway", |ui| self.gateway_card(ui, actions));
         card(ui, icons::NETWORK, "Can friends reach me?", |ui| self.net_check_card(ui, actions));
         card(ui, icons::PERSON, "A friend cannot get in?", |ui| self.cannot_join_card(ui));
         card(ui, icons::TUNNEL, "Tunnel address (Playit)", |ui| self.tunnel_card(ui, actions));
+    }
+
+    fn gateway_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let paired = bsm_core::gateway::configured(&bsm_core::paths::data_dir());
+        let idle = self.busy.is_none() && self.pending_public.is_none() && self.open_to_internet().is_none();
+        let conflict = self.settings.port_forwarded || self.settings.tunnel_address().is_some();
+        let community = bsm_core::gateway::bundled() && !paired && !self.settings.use_gateway;
+        if community {
+            ui.add_enabled_ui(idle && !conflict, |ui| {
+                switch_row(ui, &mut self.settings.allow_community_gateway, "Use community gateways",
+                    "Go public uses a community gateway. Its operator can see player addresses and game traffic. Keep BSM open.");
+            });
+        }
+        if paired || self.settings.use_gateway {
+            ui.add_enabled_ui(idle, |ui| {
+                switch_row(
+                    ui,
+                    &mut self.settings.use_gateway,
+                    "Use gateway for Go public",
+                    "BSM picks the fastest paired gateway. Keep BSM open while playing.",
+                );
+            });
+        }
+        if conflict {
+            muted(ui, "Turn off manual forwarding and Playit before importing a gateway.");
+        } else if !idle {
+            muted(ui, "Make private before changing gateways.");
+        } else if !bsm_core::gateway::bundled() {
+            muted(ui, "Importing enables a gateway for Go public. Only use gateway.json from a trusted host who can see game traffic. No gateway is bundled.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            if button_if(ui, idle && !conflict, icons::TUNNEL, "Import gateway").clicked() {
+                actions.push(Action::ImportGateway);
+            }
+            if (paired || community)
+                && button_if(ui, self.busy.is_none(), icons::NETWORK, "Test gateway ping").clicked()
+            {
+                actions.push(Action::TestGateway);
+            }
+        });
     }
 
     fn public_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -77,23 +118,43 @@ impl App {
         let tunnel = self.settings.tunnel_address().is_some();
         let mut listed = self.settings.listed && !tunnel;
         let hint = if tunnel { LIST_TUNNEL_HINT } else { LIST_HINT };
-        ui.add_enabled_ui(!tunnel, |ui| {
-            switch_row(ui, &mut listed, "Show in BOIII's server list", hint);
-        });
+        ui.add_enabled_ui(
+            !tunnel
+                && !((self.settings.use_gateway
+                    || bsm_core::gateway::automatic(&self.settings, &bsm_core::paths::data_dir()))
+                    && self.open_to_internet().is_some()),
+            |ui| {
+                switch_row(ui, &mut listed, "Show in BOIII's server list", hint);
+            },
+        );
         if tunnel {
             return;
         }
         self.settings.listed = listed;
+        if self.settings.use_gateway && !self.settings.port_forwarded {
+            return;
+        }
         switch_row(ui, &mut self.settings.port_forwarded, "I opened the port myself", FORWARDED_HINT);
     }
 
     fn public_state(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let idle = self.busy.is_none();
         let Some(open) = self.open_to_internet() else {
-            muted(ui, PUBLIC_HINT);
+            muted(
+                ui,
+                if self.settings.use_gateway {
+                    "Go public uses your paired gateway. Keep BSM open."
+                } else {
+                    PUBLIC_HINT
+                },
+            );
             ui.add_space(4.0);
             if big_button(ui, icons::PUBLIC, "Go public", ACCENT_BUTTON, idle).clicked() {
-                actions.push(Action::GoPublic);
+                actions.push(if bsm_core::gateway::automatic(&self.settings, &bsm_core::paths::data_dir()) {
+                    Action::HostPublic
+                } else {
+                    Action::GoPublic
+                });
             }
             return;
         };

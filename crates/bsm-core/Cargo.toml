@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Setup, launch and status logic for a Black Ops III BOIII dedicated server"
 
 [dependencies]
+bsm-gateway = { path = "../bsm-gateway" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 winreg = "0.52"

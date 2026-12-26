@@ -94,6 +94,8 @@ pub enum Action {
     SteamInstall,
     Steamcmd,
     PickServerDir,
+    ImportGateway,
+    TestGateway,
     PickGameDir,
     AutoDirs,
     Open(PathBuf),
@@ -448,6 +450,26 @@ impl App {
                     self.refresh(ctx);
                 }
             }
+            Action::ImportGateway => {
+                if let Some(file) = rfd::FileDialog::new().set_title("Import gateway")
+                    .add_filter("BSM gateway", &["json"]).pick_file() {
+                    match bsm_core::gateway::import(&paths::data_dir(), &file) {
+                        Ok(_) => {
+                            self.settings.use_gateway = true;
+                            if let Err(e) = self.save_now() {
+                                self.dialog = Some(Dialog::notice("Import gateway", e.to_string()));
+                            }
+                        }
+                        Err(e) => self.dialog = Some(Dialog::notice("Import gateway", e.to_string())),
+                    }
+                }
+            }
+            Action::TestGateway => self.run_job(ctx, "Test gateway ping", |env, log, tx| {
+                let text = bsm_core::gateway::check(&env.data_dir)?;
+                log(&text);
+                let _ = tx.send(Message::Info("Gateway ping".into(), text));
+                Ok(())
+            }),
             Action::PickGameDir => self.pick_game_dir(ctx),
             Action::AutoDirs => {
                 self.settings.server_dir = None;
@@ -813,7 +835,7 @@ fn go_public_job(
     if or_get_server_files(server::server_files_at_hand(env), tx)?.is_none() {
         return Ok(());
     }
-    let plan = public::plan(env, true, log);
+    let plan = if explicit_click { public::desktop_plan(env, log) } else { public::plan(env, true, log) };
     // Keep the full question for commands, advanced settings and replacing a block rule.
     let standard = explicit_click
         && !plan.approval_changed

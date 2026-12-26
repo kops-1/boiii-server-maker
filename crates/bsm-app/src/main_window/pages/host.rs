@@ -45,6 +45,7 @@ enum RotationEdit {
 /// Session-only undo. A manual edit takes precedence over the shortcut.
 #[derive(Default)]
 pub(crate) struct GameNight {
+    expanded: bool,
     tour: Option<Vec<String>>,
     coop: Option<[bool; 2]>,
     perks: Option<[bool; 2]>,
@@ -95,6 +96,20 @@ fn shortcut<const N: usize>(
 }
 
 impl GameNight {
+    fn active(s: &Settings) -> Vec<String> {
+        [
+            (s.rules.join_at_once && s.rules.catch_up, "Drop-in co-op"),
+            (s.feed_joins && s.feed_downs && s.feed_powerups, "Team updates"),
+            (s.hud_health && s.hud_timers && s.hud_round, "Survival HUD"),
+            (s.rules.no_perk_limit && s.keep_perks, "Perk Party"),
+            (s.double_points && s.rules.box_upgraded, "Bonus loot"),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, label)| tl(label))
+        .collect()
+    }
+
     fn sync(&mut self, s: &Settings) {
         if self.tour.as_ref().is_some_and(|t| t != &s.rotation || t.first() != Some(&s.map)) {
             self.tour = None;
@@ -274,12 +289,22 @@ impl App {
             card(ui, icons::FRIENDS, "Players", |ui| self.players_card(ui, actions));
         }
         if self.settings.continue_save.is_empty() && self.discovered {
-            self.game_night.draw(
-                ui,
-                &mut self.settings,
-                &self.discovery,
-                self.busy.is_none() && self.pending_public.is_none(),
-            );
+            let idle = self.busy.is_none() && self.pending_public.is_none();
+            if !self.settings.show_all_tools {
+                ui.add_enabled_ui(idle, |ui| {
+                    let active = GameNight::active(&self.settings);
+                    super::rules::host_modes(
+                        ui,
+                        &active,
+                        &mut self.settings.rules,
+                        &mut self.quick_play,
+                        &mut self.game_night.expanded,
+                    )
+                });
+            }
+            if self.settings.show_all_tools || self.game_night.expanded {
+                self.game_night.draw(ui, &mut self.settings, &self.discovery, idle);
+            }
         }
         card(ui, icons::MAP, "Map", |ui| self.map_card(ui, ctx, actions));
         card(ui, icons::HOST, "Server", |ui| self.server_card(ui, actions));
@@ -808,6 +833,10 @@ mod night_tests {
         assert!(s.hud_health && s.hud_timers && s.hud_round);
         assert!(s.feed_joins && s.feed_downs && s.feed_powerups);
         assert!(s.double_points && s.rules.box_upgraded);
+        assert_eq!(
+            GameNight::active(&s),
+            ["Drop-in co-op", "Team updates", "Survival HUD", "Perk Party", "Bonus loot"]
+        );
         s.rules.start_round = 15;
         original.rules.start_round = 15;
         for label in [
@@ -820,6 +849,7 @@ mod night_tests {
             click_button(label, |ui| night.draw(ui, &mut s, &d, true));
         }
         assert_eq!(s, original);
+        assert!(GameNight::active(&s).is_empty());
     }
 
     #[test]

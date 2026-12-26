@@ -353,6 +353,10 @@ impl App {
                 ui,
                 if self.pending_public.is_some() {
                     "Waiting for Steam. Hosting will start automatically when the download finishes."
+                } else if bsm_core::gateway::automatic(&self.settings, &bsm_core::paths::data_dir()) {
+                    "Go public uses a community gateway. Its operator can see player addresses and game traffic. Keep BSM open."
+                } else if self.settings.use_gateway {
+                    "Go public uses your paired gateway. Keep BSM open."
                 } else {
                     "Go public gets missing files (about 5 GB), requests firewall and router access and shares your address. Anyone can join a listed server without a password. If blocked, only a friend code may be available."
                 },
@@ -446,6 +450,9 @@ impl App {
                 let go = big_button(ui, icons::PUBLIC, "Go public", ACCENT_BUTTON, idle && self.discovered);
                 push(go.on_hover(GO_PUBLIC_HINT).clicked(), Action::HostPublic);
             }
+        }
+        if !self.settings.show_all_tools && !self.running() {
+            return;
         }
         let play = big_button(ui, icons::GAME, "Play", FIELD, idle);
         push(play.on_hover("Starts the game on this PC, ready to join your server").clicked(), Action::Play);

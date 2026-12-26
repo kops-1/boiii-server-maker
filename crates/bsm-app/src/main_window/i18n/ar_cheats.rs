@@ -3,6 +3,15 @@
 
 #[rustfmt::skip]
 pub const AR: &[(&str, &str)] = &[
+    ("Easy start", "بداية سهلة"),
+    ("Two random upgraded weapons and a 10-point mystery box.", "سلاحان عشوائيان مطوران وصندوق مقابل 10 نقاط."),
+    ("Wall to box", "من الجدار إلى الصندوق"),
+    ("Add wall weapons to a 10-point mystery box that stays put.", "أضف أسلحة الجدار إلى صندوق ثابت مقابل 10 نقاط."),
+    ("Game night extras", "إضافات ليلة اللعب"),
+    ("Hide extras", "إخفاء الإضافات"),
+    ("Active extras: {}", "الإضافات المفعلة: {}"),
+    ("Easy start gives two upgraded weapons and a 10-point box. Shuffle picks a mode for you.", "البداية السهلة تمنحك سلاحين مطورين وصندوقًا مقابل 10 نقاط. النمط العشوائي يختار لك طريقة اللعب."),
+    ("{} · {}", "{} · {}"),
     ("Player names separated by commas. Leave it empty and every player on the server can open the menu. In the game you can let single players in under Players.", "أسماء اللاعبين تفصل بينها فواصل. اتركها فارغة ليستطيع كل لاعب على السيرفر فتح القائمة. وداخل اللعبة يمكنك السماح للاعبين محددين من قسم Players."),
     ("open and close", "فتح وإغلاق"),
     ("down", "للأسفل"),

@@ -2,7 +2,9 @@
 
 **One click on Go public.** The app gets the missing files, starts a Zombies map and handles networking in the background. Anyone with the map and a compatible BOIII client can find the server in the public Internet list, select **Join** and play.
 
-Start with the app and a Steam copy of Black Ops III Zombies on Windows 10 or 11 x64. The host needs no manual downloads, router configuration or extra account. Neither player needs a console command, friend code, VPN, tunnel, game relay or paid service.
+Start with the app and a Steam copy of Black Ops III Zombies on Windows 10 or 11 x64. The goal is no manual downloads, router configuration or account for the host. Players use the regular BOIII list without a separate client, code or paid service.
+
+For strict CGNAT, the [experimental game gateway](GATEWAY.md) supports an embedded community directory and optional private pairing. The directory has no approved hosts yet. Before release, verify a real list join from a second network and measure in-game latency on mobile data. A successful gateway ping alone does not meet either requirement. See the [agent guide and evidence](research/community-gateways.md).
 
 **Two checks decide whether 1.0 can ship.** Start them in parallel and repeat both on the final packages.
 
@@ -47,7 +49,7 @@ Keep normal Zombies as the default. Offer these extras without requiring setup o
 
 | Game night options | What players get |
 | --- | --- |
-| **Quick play** | Implemented in [Game rules](../crates/bsm-app/src/main_window/pages/rules.rs). **Box Party** keeps the 10-point mystery box in one place. **Round 10 Rush** starts a new game at round 10 with upgraded shotguns. **Roulette** changes weapons every round. Switching picks restores the previous settings first. Undo lasts for the session until a controlled rule changes. Verify all three in game before release. |
+| **Quick play** | Implemented in [Game rules](../crates/bsm-app/src/main_window/pages/rules.rs). **Box Party** keeps the 10-point mystery box in one place. **Round 10 Rush** starts a new game at round 10 with upgraded shotguns. **Roulette** changes weapons every round. Switching picks restores the previous settings first. Undo lasts for the session until a controlled rule changes. The Host shortcuts share selection and Undo with Game rules. Verify all eight modes in game before release. |
 | **Surprise me** | Host picks an installed map from the rotation or an official map if no rotation is set. It skips the current map and avoids the last recorded map when possible. Players still need any applicable DLC. |
 | **Team challenge** | Scores shows the last recorded game's progress toward 100 combined headshots and the best round on that map. The recap reads [saved results](../crates/bsm-core/src/scores.rs) in import order before ranking them. |
 | **Vote for the next map** | Offer a rematch or the next eligible maps in chat. Count one vote per player. A tie or no votes keeps the planned rotation. Apply the winner only after the match. |

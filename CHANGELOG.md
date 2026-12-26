@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **4G/5G gateway preview** adds game-only UDP forwarding, a ping check and automatic selection among community or private gateways. The built-in directory is empty pending approval of a public host. See [setup and limitations](docs/GATEWAY.md). For whoever runs a gateway, releases carry `bsm-gateway.zip` (Windows and Linux) and a static `bsm-gateway-linux-x86_64`, built and checked by CI. They are not in the installer.
+
 **The short version**
 
 - **Friends can join when no port can be opened**, as on many 4G/5G connections: the server gets a friend code of its own, for BOIII's launcher. It costs nothing and needs no other program. Two very strict networks may still not reach each other.
@@ -18,8 +20,9 @@
 - **Team updates** shows joins, downs and power-ups. **Bonus loot** doubles points and upgrades mystery box weapons. Each shortcut has a separate Undo for the current session.
 - **Survival HUD** adds health, timers and a round banner. **Perk Party** lets players buy every perk and keep their perks when downed. Both shortcuts are on Host under Game night and have independent Undo buttons.
 - **Undo map pick** reverses the last Surprise me choice, including the order of a rotation. Changing the map or editing the rotation manually clears that undo.
-- On **Host → Game night**, **Three-map tour** keeps the selected official map first and adds two other installed official maps. It leaves existing rotations alone. **Drop-in co-op** enables immediate late joins and catch-up points. Each button has its own Undo while its settings are unchanged.
-- **Shuffle mode** on Game rules picks a different Quick play mode. It skips Round 10 Rush when continuing a save. The six choices include Arms Race, Wonder Box and Sniper Night.
+- On **Host → Game night extras** in Simple view or **Host → Game night** with all tools visible, **Three-map tour** keeps the selected official map first and adds two other installed official maps. It leaves existing rotations alone. **Drop-in co-op** enables immediate late joins and catch-up points. Each button has its own Undo while its settings are unchanged.
+- **Easy start** on Host gives two random upgraded weapons and a 10-point mystery box. **Wall to box** adds wall weapons to a fixed 10-point box. **Shuffle mode** chooses from eight modes and skips Round 10 Rush when continuing a save. Host and Game rules share one Undo.
+- In Simple view, Play, Copy invite and Favorites appear when the server starts. Choose **Show all tools** to use them before starting.
 - **Continue last game** on Host shows the newest playable save, its map, round and players. **Resume locally** backs up the slot and starts the server. The first player triggers loading. The same action is available as `bsm resume`.
 - **Surprise me** picks a different installed map. With a rotation it moves the starting point and keeps the cycle intact. Without one it uses official maps only.
 - **Team challenge** on Scores shows the last game's combined headshots toward 100 and the best round on that map.

@@ -32,9 +32,27 @@ impl Crate {
     }
 }
 
+/// The gateway programs, which are shipped on their own for these targets.
+pub const GATEWAY: [&str; 1] = ["bsm-gateway"];
+pub const GATEWAY_TARGETS: [&str; 2] = [TARGET, "x86_64-unknown-linux-musl"];
+
 /// `THIRD-PARTY-LICENSES.txt`.
 pub fn third_party(root: &Path) -> Result<String, String> {
-    let crates = shipped_crates(&metadata(root)?)?;
+    third_party_for(root, &SHIPPED, &[TARGET])
+}
+
+/// The same for other programs of this project, built for other targets. A
+/// package that only one target needs is listed once, whichever target it is.
+pub fn third_party_for(root: &Path, shipped: &[&str], targets: &[&str]) -> Result<String, String> {
+    let mut crates: Vec<Crate> = Vec::new();
+    for target in targets {
+        for found in shipped_crates(&metadata(root, target)?, shipped)? {
+            if !crates.iter().any(|c| (&c.name, &c.version) == (&found.name, &found.version)) {
+                crates.push(found);
+            }
+        }
+    }
+    crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     let ours = root.join("xtask").join("licenses");
     let mut texts = Vec::new();
     let mut missing = Vec::new();
@@ -51,7 +69,7 @@ pub fn third_party(root: &Path) -> Result<String, String> {
             missing.join("\n  ")
         ));
     }
-    Ok(write_up(&crates, texts))
+    Ok(write_up(&crates, texts, shipped.contains(&"bsm-app")))
 }
 
 /// The notices for Rust's own library, which is inside every Rust program.
@@ -71,16 +89,16 @@ fn output(command: &mut Command) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
-fn metadata(root: &Path) -> Result<Value, String> {
+fn metadata(root: &Path, target: &str) -> Result<Value, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let args = ["metadata", "--format-version", "1", "--locked", "--filter-platform", TARGET];
+    let args = ["metadata", "--format-version", "1", "--locked", "--filter-platform", target];
     let text = output(Command::new(cargo).current_dir(root).args(args))?;
     serde_json::from_str(&text).map_err(|e| format!("cargo metadata: {e}"))
 }
 
 /// Everything the shipped programs depend on. Not what only the build or the
 /// tests need. Macros count, because the code they write is in the programs.
-fn shipped_crates(metadata: &Value) -> Result<Vec<Crate>, String> {
+fn shipped_crates(metadata: &Value, shipped: &[&str]) -> Result<Vec<Crate>, String> {
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
     let packages: HashMap<String, Value> =
@@ -92,9 +110,9 @@ fn shipped_crates(metadata: &Value) -> Result<Vec<Crate>, String> {
             (text(&node["id"]), list(&node["deps"]).iter().filter(normal).map(|d| text(&d["pkg"])).collect())
         })
         .collect();
-    let is_shipped = |p: &&Value| p["source"].is_null() && SHIPPED.contains(&text(&p["name"]).as_str());
+    let is_shipped = |p: &&Value| p["source"].is_null() && shipped.contains(&text(&p["name"]).as_str());
     let mut open: Vec<String> = packages.values().filter(is_shipped).map(|p| text(&p["id"])).collect();
-    if open.len() != SHIPPED.len() {
+    if open.len() != shipped.len() {
         return Err("cargo metadata does not list the shipped programs".into());
     }
     let mut seen = BTreeSet::new();
@@ -172,14 +190,15 @@ fn find(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn write_up(crates: &[Crate], texts: Vec<(String, String)>) -> String {
+fn write_up(crates: &[Crate], texts: Vec<(String, String)>, with_icons: bool) -> String {
     let line = "=".repeat(78);
     let mut out = String::from(
         "Third-party software in Boiii Server Maker\n\n\
          The programs contain the open-source packages listed here, unmodified. Their\n\
          licence texts follow the list. Rust's own library is described in\n\
-         LICENSES-rust-library.html, and the icons in LICENSE-icons.txt.\n",
+         LICENSES-rust-library.html",
     );
+    out += if with_icons { ", and the icons in LICENSE-icons.txt.\n" } else { ".\n" };
     let source = |c: &&Crate| c.license.contains("MPL-");
     for c in crates.iter().filter(source) {
         out += &format!(
@@ -247,6 +266,22 @@ mod tests {
         assert!(!text.contains("\ntempfile "), "only tests use it");
         assert!(!text.contains("\nwinresource "), "only the build uses it");
         assert!(rust_library(&root).unwrap().len() > 1000);
+    }
+
+    #[test]
+    fn the_gateway_notices_cover_both_platforms() {
+        let root = crate::workspace_root();
+        let text = third_party_for(&root, &GATEWAY, &GATEWAY_TARGETS).unwrap();
+        // Inside both programs, and the texts that go with them.
+        for package in ["\r\nquinn ", "\r\nring ", "\r\nrustls ", "\r\nrcgen ", "\r\ntokio "] {
+            assert!(text.contains(package), "{package:?}");
+        }
+        assert!(text.contains("Apache License"), "the text of the common licence");
+        assert!(!text.contains("\r\negui "), "the window is not in the gateway");
+        assert!(!text.contains("\r\ntempfile "), "only tests use it");
+        // Whatever the Windows programs of the project carry is a superset on that target.
+        let windows = third_party_for(&root, &GATEWAY, &[TARGET]).unwrap();
+        assert!(windows.len() <= text.len());
     }
 
     #[test]

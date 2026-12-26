@@ -1,0 +1,44 @@
+Scope: local mock UDP endpoints only. No game, master registration or public deployment.
+Base commit: d198df5bbe23715f92cef96f8f802e8c61ecec32 plus working tree
+Catalog entries: 0
+Rust: rustc 1.98.1 (48a229cea 2026-09-01)
+cargo tree --frozen -p bsm-app -i quinn --prefix none
+quinn v0.11.12
+bsm-gateway v0.51.0 (<repo>\crates\bsm-gateway)
+bsm-core v0.51.0 (<repo>\crates\bsm-core)
+bsm-app v0.51.0 (<repo>\crates\bsm-app)
+cargo test --frozen -p bsm-gateway --lib -- --nocapture --test-threads=1
+
+running 4 tests
+test tests::community_without_pairing_can_probe_and_host_exclusively ... Loopback only, median of three QUIC probes: 958 microseconds
+ok
+test tests::fastest_available_when_first_game_port_is_busy ... ok
+test tests::local_master_two_players_and_private_shutdown ... ok
+test tests::replies_require_recent_traffic_and_have_a_limit ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+
+cargo test --frozen -p bsm-core --lib gateway -- --test-threads=1
+
+running 4 tests
+test gateway::tests::only_explicit_pairings_and_no_private_or_shared_addresses ... ok
+test gateway::tests::release_catalog_and_community_policy ... ok
+test pcp::tests::gateway_maps_renews_and_releases_only_our_udp_port ... ok
+test public::tests::gateway_mode_skips_firewall_and_fails_closed_without_pairing ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 344 filtered out; finished in 0.03s
+
+cargo test --frozen -p bsm-core --lib community_plan -- --test-threads=1
+
+running 1 test
+test public::tests::community_plan_skips_router_setup_and_separates_approval ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 347 filtered out; finished in 0.00s
+
+B598F2F571AEA7EEB2101C94EECB08AF5CDA36E63B09AE02FCABA5E032BB864A  Cargo.lock
+A5338D955B09046EC0B16F3A9625B7955C763AAE07DC722E474E6078745F932F  crates/bsm-core/src/community-gateways.json
+B0348CAE30AB949F964C96D27774EFE103A52E6C2AE2239AD19C25B4A7610568  crates/bsm-core/src/public.rs
+F7031764926BFAB8CA963C5474D9AD55DF513B0609585834432A1050DC922D03  crates/bsm-core/src/gateway.rs
+44B3C47FC166C862A50508BC78BD8D5363FB401B23156AF09497D41FB3264274  crates/bsm-gateway/src/lib.rs
+7EFA00B1B6F799F19B4E12CF753F2FEB8FD92BBD95B5945841F131F0B51B92DA  crates/bsm-gateway/src/main.rs
+4763025929A86E61978487D1B1948476ABCFD1A12E4B3BAD1577DCAD095B0A64  crates/bsm-app/src/main_window/actions.rs

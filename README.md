@@ -27,8 +27,10 @@ A desktop app for the BOIII client. Pick a map, press **Go public**, and send yo
 | Feature | What you can do |
 | --- | --- |
 | **One-click public server** | The main **Go public** button requests missing files through Steam, starts the server, asks for firewall and router access, copies the invite and checks BOIII's public list. |
+| **4G/5G gateway preview** | Go public can select the fastest available built-in gateway. No hosted gateway has been verified yet. [Private setup](docs/GATEWAY.md) and [agent test evidence](docs/research/community-gateways.md) are available. |
 | **Keeps running** | Starts the server again when it crashes or stops answering, also with the window closed, and, if you switch on **Start with Windows**, after a reboot. Says what happened when you come back. |
 | **5 to 8 players** | More than the game's four, with a script on the server. Players need no mod. |
+| **Quick play** | In Simple view, choose **Easy start** or **Shuffle mode** on Host. Open **Game night extras** for co-op, tours and other options. Choose **Game rules** for all eight modes. Undo restores your earlier settings during the same session. |
 | **Game rules** | Weapon sets, roulette, gun game, mystery box, start round, zombie counter, chat commands and more, all on the server. |
 | **Script mods** | Run several `.gsc` mods together. They work for every player without a download. One Workshop mod can run as well; BOIII offers it to players who join. |
 | **Automatic setup** | Finds your Steam libraries, prepares the server files and writes the configuration. Gets missing server files through Steam or SteamCMD. |

@@ -23,6 +23,7 @@ pub mod fsutil;
 pub mod game;
 pub mod game_crash;
 pub mod game_error;
+pub mod gateway;
 pub mod hud_style;
 pub mod install;
 pub mod joining;

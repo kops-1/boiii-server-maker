@@ -1,6 +1,6 @@
 //! Game rules tab: weapon sets, the mystery box and comforts for the players.
 
-use crate::i18n::tlf;
+use crate::i18n::{tl, tlf};
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, App};
@@ -15,7 +15,9 @@ const CHAT_HINT: &str = "Players type !help, !round, !stats, !players, !give NAM
 /// Quick picks next to the start round.
 const START_ROUNDS: [u8; 6] = [1, 5, 10, 15, 20, 30];
 
-const QUICK: [Choice; 6] = [
+const QUICK: [Choice; 8] = [
+    ("easy", "Easy start", "Two random upgraded weapons and a 10-point mystery box."),
+    ("wall", "Wall to box", "Add wall weapons to a 10-point mystery box that stays put."),
     ("ladder", "Arms Race", "An upgraded weapon every 15 kills."),
     ("wonder", "Wonder Box", "Mystery box wonder weapons for 10 points."),
     ("snipers", "Sniper Night", "Start with two upgraded sniper rifles."),
@@ -73,6 +75,16 @@ impl QuickPlay {
     fn select(r: &mut Rules, id: String) -> Self {
         let before = Picks::read(r);
         match id.as_str() {
+            "easy" => {
+                r.weapon_set = "mixed".into();
+                r.set_upgraded = true;
+                r.box_cheap = true;
+            }
+            "wall" => {
+                r.box_contents = "all".into();
+                r.box_cheap = true;
+                r.box_stays = true;
+            }
             "ladder" | "snipers" => {
                 r.weapon_set = if id == "ladder" { "gungame" } else { "sniper" }.into();
                 r.set_upgraded = true;
@@ -124,12 +136,67 @@ fn choices(ui: &mut egui::Ui, list: &[Choice], value: &mut String, blocked: impl
     }
 }
 
-fn quick_card(ui: &mut egui::Ui, rules: &mut Rules, quick: &mut Option<QuickPlay>, continuing: bool) {
+fn current_mode<'a>(quick: &'a mut Option<QuickPlay>, rules: &Rules) -> &'a str {
     if quick.as_ref().is_some_and(|q| q.applied != Picks::read(rules)) {
         *quick = None;
     }
+    quick.as_ref().map_or("", |q| &q.id)
+}
+
+fn change_mode(quick: &mut Option<QuickPlay>, rules: &mut Rules, next: Option<String>) {
+    if let Some(previous) = quick.take() {
+        previous.undo(rules);
+    }
+    *quick = next.map(|id| QuickPlay::select(rules, id));
+}
+
+/// Uses the same selection and undo as Game rules. Never starts the server.
+pub(super) fn host_modes(
+    ui: &mut egui::Ui,
+    active: &[String],
+    rules: &mut Rules,
+    quick: &mut Option<QuickPlay>,
+    expanded: &mut bool,
+) {
+    card(ui, icons::GAME, "Quick play", |ui| {
+        let current = current_mode(quick, rules);
+        let mut next = None;
+        let mut undo = false;
+        ui.horizontal_wrapped(|ui| {
+            if button_if(ui, current != "easy", icons::STAR, "Easy start").clicked() {
+                next = Some("easy".to_owned());
+            }
+            if button(ui, icons::SWAP, "Shuffle mode").clicked() {
+                next = shuffle(current, false).map(str::to_owned);
+            }
+            let label = if *expanded { "Hide extras" } else { "Game night extras" };
+            if button(ui, icons::TUNE, label).clicked() {
+                *expanded = !*expanded;
+            }
+            undo = !current.is_empty() && button(ui, icons::REFRESH, "Undo quick play").clicked();
+        });
+        if undo || next.is_some() {
+            change_mode(quick, rules, next);
+        }
+        if let Some((_, title, hint)) =
+            QUICK.iter().find(|(id, _, _)| quick.as_ref().is_some_and(|q| q.id == *id))
+        {
+            icon_label(ui, icons::DONE, &tlf("{} · {}", &[&tl(title), &tl(hint)]), 14.0, GOOD);
+        } else {
+            muted(
+                ui,
+                "Easy start gives two upgraded weapons and a 10-point box. Shuffle picks a mode for you.",
+            );
+        }
+        if !*expanded && !active.is_empty() {
+            muted(ui, &tlf("Active extras: {}", &[&active.join(" · ")]));
+        }
+    });
+}
+
+fn quick_card(ui: &mut egui::Ui, rules: &mut Rules, quick: &mut Option<QuickPlay>, continuing: bool) {
     card(ui, icons::PLAY, "Quick play", |ui| {
-        let current = quick.as_ref().map_or("", |q| &q.id);
+        let current = current_mode(quick, rules);
         let mut pick = current.to_owned();
         choices(ui, &QUICK, &mut pick, |id| continuing && id == "rush");
         if continuing {
@@ -148,16 +215,11 @@ fn quick_card(ui: &mut egui::Ui, rules: &mut Rules, quick: &mut Option<QuickPlay
                         pick = next.to_owned();
                     }
                 }
-                quick.is_some() && button(ui, icons::REFRESH, "Undo quick play").clicked()
+                !current.is_empty() && button(ui, icons::REFRESH, "Undo quick play").clicked()
             })
             .inner;
         if undo || pick != current {
-            if let Some(previous) = quick.take() {
-                previous.undo(rules);
-            }
-            if !undo {
-                *quick = Some(QuickPlay::select(rules, pick));
-            }
+            change_mode(quick, rules, (!undo).then_some(pick));
         }
     });
 }
@@ -259,6 +321,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn host_and_rules_share_undo_and_preserve_custom_settings() {
+        let _en = crate::i18n::in_language("en");
+        let mut r = Rules { weapon_set: "smg".into(), welcome: "Welcome".into(), ..Default::default() };
+        let original = r.clone();
+        let mut quick = None;
+        let mut expanded = false;
+        click_button("Easy start", |ui| host_modes(ui, &[], &mut r, &mut quick, &mut expanded));
+        assert!(r.set_upgraded && r.box_cheap && r.weapon_set == "mixed");
+        click_button("Game night extras", |ui| host_modes(ui, &[], &mut r, &mut quick, &mut expanded));
+        assert!(expanded);
+        click_button("Shuffle mode", |ui| host_modes(ui, &[], &mut r, &mut quick, &mut expanded));
+        assert_ne!(quick.as_ref().unwrap().id, "easy");
+        click_button("Undo quick play", |ui| quick_card(ui, &mut r, &mut quick, false));
+        assert_eq!(r, original);
+    }
+
+    #[test]
     fn gui_click_each_tile_and_block_round_override_on_resume() {
         let _en = crate::i18n::in_language("en");
         let mut r = Rules::default();
@@ -316,6 +395,8 @@ mod tests {
                 "ladder" => assert!(r.weapon_set == "gungame" && r.set_upgraded),
                 "snipers" => assert!(r.weapon_set == "sniper" && r.set_upgraded),
                 "wonder" => assert!(r.box_contents == "wonder" && r.box_cheap),
+                "easy" => assert!(r.weapon_set == "mixed" && r.set_upgraded && r.box_cheap),
+                "wall" => assert!(r.box_contents == "all" && r.box_cheap && r.box_stays),
                 "box" => assert!(r.box_cheap && r.box_stays),
                 "rush" => assert!(r.start_round == 10 && r.weapon_set == "shotgun" && r.set_upgraded),
                 "roulette" => assert!(r.weapon_set == "roulette" && !r.set_upgraded),

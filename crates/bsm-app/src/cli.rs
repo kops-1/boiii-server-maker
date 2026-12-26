@@ -19,6 +19,7 @@ Boiii Server Maker - command line
 
   bsm status                 Show what was found on this PC and whether the server runs
   bsm setup [options]        Prepare the server (files, BOIII client, Zombies files, config)
+  bsm check-public           Check the running server in the BOIII list without opening any ports
   bsm resume [options]       Back up the newest playable save and start it locally
   bsm start [options]        Start the server (add --wait 180 to wait until it answers)
   bsm public [options]       Start the server and open it to the internet: firewall,
@@ -500,6 +501,9 @@ fn missing_files(e: Error) -> Result<i32, Error> {
 
 /// Exit codes: 0 open to the internet, 2 cancelled or files missing, 3 running but not reachable.
 fn go_public(env: &Env, yes: bool, change_firewall: bool) -> Result<i32, Error> {
+    if env.settings.use_gateway {
+        return Err(Error::other("Use Go public in the desktop app and keep BSM open for the gateway."));
+    }
     if let Err(e) = server::server_files_at_hand(env) {
         return missing_files(e);
     }
@@ -706,6 +710,41 @@ fn run() -> Result<i32, Error> {
         "version" | "--version" => {
             println!("{} {}", bsm_core::APP_TITLE, bsm_core::VERSION);
             Ok(0)
+        }
+        "check-public" => {
+            let env = Env::discover(settings);
+            let status = server::status(&env);
+            if status.state != State::Running {
+                return Err(Error::other("No running BOIII map to check."));
+            }
+            let open = public::current(&env)
+                .filter(|o| o.port == status.port)
+                .ok_or_else(|| Error::other("No current public session for this game port."))?;
+            if !env.settings.listed || env.settings.tunnel_address().is_some() {
+                return Err(Error::other("Internet listing is disabled for this session."));
+            }
+            let state = if open.discover {
+                netcheck::mobile_listing(&env.data_dir, &status.info)
+            } else if let Ok(address) = open.address.parse::<std::net::SocketAddrV4>() {
+                let protocol = status.info.get("protocol").and_then(|s| s.parse().ok()).unwrap_or(8);
+                netcheck::listing(address, protocol)
+            } else {
+                return Err(Error::other("This session only has a friend code."));
+            };
+            use netcheck::Listing;
+            println!(
+                "{}",
+                match state {
+                    Listing::Listed => "BOIII returned a matching listing.",
+                    Listing::Missing => "BOIII did not return this endpoint.",
+                    Listing::Unavailable => "The BOIII listing check was unavailable.",
+                    Listing::Unverified => "No verified match for this server at the shared address.",
+                    Listing::NoReply =>
+                        "BOIII returned a candidate at the shared address. The host received no query reply.",
+                }
+            );
+            println!("This host-side check cannot verify an external join.");
+            Ok(if state == Listing::Listed { 0 } else { 3 })
         }
         "status" | "detect" => {
             let env = Env::discover(settings);

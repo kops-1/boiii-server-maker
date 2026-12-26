@@ -91,9 +91,29 @@ impl Opening {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gateway: Option<GatewaySession>,
     // Old files had a global "agreed" flag with no server identity.
     approval: Option<Approval>,
     open: Option<Opening>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GatewaySession {
+    id: String,
+    owner: u32,
+    created: u64,
+    latency_ms: u64,
+}
+
+impl GatewaySession {
+    fn alive(&self) -> bool {
+        crate::proc::info(self.owner).is_some_and(|p| p.created == self.created)
+    }
+}
+
+pub fn gateway_latency(env: &Env) -> Option<u64> {
+    load(env).gateway.filter(GatewaySession::alive).map(|g| g.latency_ms)
 }
 
 /// Only remember exposure settings. Never copy a password into public.json.
@@ -109,7 +129,12 @@ struct Approval {
     forwarded: bool,
 }
 
+#[cfg(test)]
 fn approval(env: &Env) -> Option<Approval> {
+    approval_for(env, false)
+}
+
+fn approval_for(env: &Env, community: bool) -> Option<Approval> {
     let s = &env.settings;
     s.remember_public.then(|| Approval {
         server_dir: env.server_dir.clone(),
@@ -118,7 +143,13 @@ fn approval(env: &Env) -> Option<Approval> {
         listed: s.listed,
         password_required: !s.password.is_empty(),
         menu_access: s.menu.then(|| s.menu_players.clone()),
-        tunnel: s.tunnel_address().map(str::to_owned),
+        tunnel: if community {
+            Some(crate::gateway::community_id())
+        } else if s.use_gateway {
+            Some(crate::gateway::identity(&env.data_dir))
+        } else {
+            s.tunnel_address().map(str::to_owned)
+        },
         forwarded: s.port_forwarded,
     })
 }
@@ -155,7 +186,11 @@ fn now() -> u64 {
 
 /// How players on the internet reach the server, if it is public.
 pub fn current(env: &Env) -> Option<Opening> {
-    load(env).open.filter(Opening::can_be_reached)
+    let saved = load(env);
+    if saved.gateway.is_some_and(|g| !g.alive()) {
+        return None;
+    }
+    saved.open.filter(Opening::can_be_reached)
 }
 
 /// This PC's address as BOIII's master server sees it, if it was asked.
@@ -168,7 +203,11 @@ pub fn seen_from_outside(env: &Env) -> Option<Ipv4Addr> {
 /// cannot reach it there, and what somebody with a tunnel may want to hide.
 pub fn is_announced(env: &Env) -> bool {
     let direct = |open: Opening| open.discover || open.address.parse::<SocketAddrV4>().is_ok();
-    env.settings.listed && env.settings.tunnel_address().is_none() && current(env).is_some_and(direct)
+    let saved = load(env);
+    env.settings.listed
+        && env.settings.tunnel_address().is_none()
+        && saved.gateway.is_none()
+        && saved.open.filter(Opening::can_be_reached).is_some_and(direct)
 }
 
 /// Tells the running server the same, and the list at once. By itself the
@@ -196,6 +235,7 @@ pub struct Plan {
     /// False: leave the Windows Firewall alone.
     pub change_firewall: bool,
     pub tunnel: Option<String>,
+    gateway: Option<String>,
     pub agreed_before: bool,
     pub approval_changed: bool,
     remember: bool,
@@ -222,8 +262,22 @@ fn runs_with_other_access(env: &Env, status: &server::Status) -> bool {
 
 /// Looks at what has to change. Changes nothing. Takes a few seconds.
 pub fn plan(env: &Env, change_firewall: bool, log: &dyn Fn(&str)) -> Plan {
+    make_plan(env, change_firewall, log, false)
+}
+
+/// Only the interactive desktop action can opt into a bundled public node.
+pub fn desktop_plan(env: &Env, log: &dyn Fn(&str)) -> Plan {
+    make_plan(env, true, log, crate::gateway::automatic(&env.settings, &env.data_dir))
+}
+
+fn make_plan(env: &Env, change_firewall: bool, log: &dyn Fn(&str), community: bool) -> Plan {
     let settings = &env.settings;
-    let change_firewall = change_firewall && !router::is_trial();
+    let gateway = if community {
+        Some(crate::gateway::community_id())
+    } else {
+        settings.use_gateway.then(|| crate::gateway::identity(&env.data_dir))
+    };
+    let change_firewall = change_firewall && !router::is_trial() && gateway.is_none();
     let tunnel = settings.tunnel_address().map(str::to_string);
     let firewall = if tunnel.is_some() || !change_firewall {
         Firewall::Unknown("not looked at".into())
@@ -233,10 +287,11 @@ pub fn plan(env: &Env, change_firewall: bool, log: &dyn Fn(&str)) -> Plan {
     };
     let status = server::status(env);
     let previous = load(env).approval;
-    let agreed_before = previous.is_some() && previous == approval(env);
+    let agreed_before = previous.is_some() && previous == approval_for(env, community);
     Plan {
         port: status.port,
         firewall,
+        gateway,
         change_firewall,
         tunnel,
         agreed_before,
@@ -280,6 +335,7 @@ impl Plan {
             );
         }
         match (&self.tunnel, &self.firewall) {
+            _ if self.gateway.is_some() => s.push_str("- Use the paired game gateway. Its operator can see game traffic and player addresses. Keep BSM open. No router or firewall rule is requested.\n"),
             (Some(tunnel), _) => s.push_str(&format!(
                 "- Nothing on this PC or your router: players use your tunnel {tunnel}.\n"
             )),
@@ -309,7 +365,9 @@ impl Plan {
             }
         }
         s.push_str("\nGood to know:\n");
-        if self.tunnel.is_none() {
+        if self.gateway.is_some() && self.listed {
+            s.push_str("- The gateway will announce its public game port to BOIII.\n");
+        } else if self.gateway.is_none() && self.tunnel.is_none() {
             s.push_str("- Players can see your public internet address.\n");
             if self.listed {
                 s.push_str(
@@ -498,7 +556,8 @@ pub fn go(env: &Env, plan: &Plan, log: &dyn Fn(&str)) -> Result<Report> {
             // The port may have been taken, and the server has another one since.
             let mut now = env.clone();
             now.settings.port = report.as_ref().map_or(env.settings.port, |r| r.port);
-            saved.approval = approval(&now);
+            saved.approval =
+                approval_for(&now, plan.gateway.as_ref() == Some(&crate::gateway::community_id()));
             store(env, &saved)
         });
         if let Err(e) = stored {
@@ -511,9 +570,99 @@ pub fn go(env: &Env, plan: &Plan, log: &dyn Fn(&str)) -> Result<Report> {
     report
 }
 
+/// A paired gateway owns both the BOIII announcement socket and the public game port.
+/// The game remains on LAN mode. Closing BSM drops QUIC and expires the public socket.
+fn open_gateway(
+    env: &Env,
+    identity: &str,
+    status: Status,
+    mut findings: Vec<(Level, String)>,
+    log: &dyn Fn(&str),
+) -> Result<Report> {
+    let port = status.port;
+    let run = server::load_run(env)
+        .filter(|r| Some(r.pid) == status.pid && r.port == port)
+        .ok_or_else(|| Error::other("Server changed before the gateway could open."))?;
+    let routes = crate::gateway::routes(&env.data_dir, identity)?;
+    let io = |e: std::io::Error| Error::other(format!("BSM gateway: {e}"));
+    log("Measuring paired gateway latency...");
+    let rt = bsm_gateway::runtime().map_err(io)?;
+    let listed = env.settings.listed;
+    let owner = crate::proc::info(std::process::id())
+        .ok_or_else(|| Error::other("Cannot identify gateway owner."))?;
+    let id = crate::rcon::new_password()?;
+    let links = rt.block_on(bsm_gateway::ranked(routes)).map_err(io)?;
+    let _guard = router_work();
+    let mut saved = load_to_change(env)?;
+    if saved.open.is_some() || !crate::proc::info(run.pid).is_some_and(|p| p.created == run.created) {
+        return Err(Error::other("Server access changed during gateway selection."));
+    }
+    let link = rt.block_on(bsm_gateway::activate_best(links, listed)).map_err(io)?;
+    let address = link.route.public().to_string();
+    let session = GatewaySession {
+        id,
+        owner: owner.pid,
+        created: owner.created,
+        latency_ms: link.latency.as_millis() as u64,
+    };
+    let detail = format!(
+        "BSM gateway {address} · {} ms to gateway. Keep BSM open. Public joins remain unverified.",
+        session.latency_ms
+    );
+    log(&detail);
+    findings.push((Level::Info, detail));
+    saved.open = Some(Opening { discover: false, address: address.clone(), port, mapping: None });
+    saved.gateway = Some(session.clone());
+    store(env, &saved)?;
+    let host = env.clone();
+    let community = identity == crate::gateway::community_id();
+    let started = std::thread::Builder::new().name("BOIII gateway".into()).spawn(move || {
+        rt.block_on(bsm_gateway::maintain(link, port, listed, || {
+            let active = load(&host).gateway == Some(session.clone());
+            if !active || !crate::proc::info(run.pid).is_some_and(|p| p.created == run.created) {
+                return false;
+            }
+            let settings = crate::settings::Settings::load(&host.data_dir);
+            settings.listed == listed
+                && if community {
+                    crate::gateway::automatic(&settings, &host.data_dir)
+                } else {
+                    settings.use_gateway
+                }
+        }));
+        let _guard = router_work();
+        if let Ok(mut saved) = load_to_change(&host) {
+            if saved.gateway.as_ref() == Some(&session) {
+                saved.open = None;
+                saved.gateway = None;
+                let _ = store(&host, &saved);
+            }
+        }
+    });
+    if let Err(e) = started {
+        saved.open = None;
+        saved.gateway = None;
+        store(env, &saved)?;
+        return Err(io(e));
+    }
+    Ok(Report { port, address: Some(address), confirmed: false, findings })
+}
+
 fn open_up(env: &Env, plan: &Plan, log: &dyn Fn(&str)) -> Result<Report> {
     let mut env = env.clone();
     let mut saved = load_to_change(&env)?;
+    if let Some(identity) = &plan.gateway {
+        if plan.tunnel.is_some() || plan.by_hand {
+            return Err(Error::other(
+                "Turn off the other tunnel or manual port forwarding before using a BSM gateway.",
+            ));
+        }
+        crate::gateway::routes(&env.data_dir, identity)?;
+    }
+    if saved.gateway.is_some() {
+        close(&env, log);
+        saved = load_to_change(&env)?;
+    }
 
     let before = server::status(&env);
     if before.stopped_by.is_some() && before.state != State::Stopped {
@@ -542,10 +691,26 @@ fn open_up(env: &Env, plan: &Plan, log: &dyn Fn(&str)) -> Result<Report> {
     }
     let port = server::status(&env).port;
     let by_hand = env.settings.port_forwarded;
-    if (by_hand || plan.tunnel.is_some()) && saved.open.as_ref().is_some_and(|o| o.mapping.is_some()) {
+    if (by_hand || plan.tunnel.is_some() || plan.gateway.is_some())
+        && saved.open.as_ref().is_some_and(|o| o.mapping.is_some())
+    {
         // The router is not needed any more.
         close(&env, log);
         saved.open = None;
+    }
+
+    if let Some(identity) = &plan.gateway {
+        direct::close(&env.data_dir);
+        if saved.open.is_some() {
+            close(&env, log);
+        }
+        let status = load_map(&env, &mut findings, log)?;
+        if !status.managed || status.state != State::Running {
+            return Err(Error::other("The gateway needs a running server managed by BSM. Wait for Running and press Go public again."));
+        }
+        // Do not leave a native heartbeat advertising the carrier address.
+        announce(&env)?;
+        return open_gateway(&env, identity, status, findings, log);
     }
 
     if let Some(tunnel) = &plan.tunnel {
@@ -897,7 +1062,11 @@ pub(crate) fn same_server(here: &BTreeMap<String, String>, there: &BTreeMap<Stri
 /// Does nothing when the server is not public or uses a tunnel.
 pub fn keep_open(env: &Env, log: &dyn Fn(&str)) -> std::result::Result<(), String> {
     let _one_at_a_time = router_work();
-    let Some(open) = load_to_change(env).map_err(|e| e.to_string())?.open else { return Ok(()) };
+    let saved = load_to_change(env).map_err(|e| e.to_string())?;
+    if saved.gateway.is_some() {
+        return Ok(());
+    }
+    let Some(open) = saved.open else { return Ok(()) };
     let status = server::status(env);
     if status.state == State::Stopped {
         return Ok(());
@@ -1031,6 +1200,7 @@ fn close_port(env: &Env, log: &dyn Fn(&str)) -> std::result::Result<(), String> 
     let _one_at_a_time = router_work();
     let mut saved = load_to_change(env)
         .map_err(|e| format!("Whether a port is still open on the router could not be looked up: {e}"))?;
+    saved.gateway = None;
     let Some(open) = saved.open.take() else { return Ok(()) };
     if let Err(e) = store(env, &saved) {
         log(&format!("Could not save that the server is no longer public: {e}"));
@@ -1059,7 +1229,7 @@ fn close_port(env: &Env, log: &dyn Fn(&str)) -> std::result::Result<(), String> 
 /// Closes it for the internet while the server runs on. Returns what is still
 /// open: this program closes only what it opened itself.
 pub fn make_private(env: &Env, log: &dyn Fn(&str)) -> Option<String> {
-    let open = current(env);
+    let open = current(env).filter(|_| load(env).gateway.is_none());
     if let Err(why) = try_close(env, log) {
         return Some(format!(
             "{why}\n\nUntil then, whoever knows the address can join. \"Stop server\" ends that."
@@ -1213,6 +1383,7 @@ mod tests {
         Plan {
             port: 27017,
             firewall: Firewall::Allowed(1),
+            gateway: None,
             change_firewall: true,
             tunnel: None,
             agreed_before: true,
@@ -1301,7 +1472,7 @@ mod tests {
             tmp.path(),
             Settings { menu: true, password: "private-example".into(), ..Default::default() },
         );
-        let saved = Saved { approval: approval(&env), open: None };
+        let saved = Saved { gateway: None, approval: approval(&env), open: None };
         store(&env, &saved).unwrap();
         assert!(!std::fs::read_to_string(file(&env)).unwrap().contains("private-example"));
         let repeat = |env: &Env| plan(env, false, &|_| {}).question().is_none();
@@ -1327,6 +1498,28 @@ mod tests {
     }
 
     #[test]
+    fn community_plan_skips_router_setup_and_separates_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path(), Settings { remember_public: true, ..Settings::default() });
+        let planned = make_plan(&env, true, &|_| {}, true);
+        assert_eq!(planned.gateway, Some(crate::gateway::community_id()));
+        assert!(!planned.change_firewall && !planned.needs_rule());
+        assert_ne!(approval_for(&env, true), approval(&env));
+        assert!(!tmp.path().join("gateway.json").exists());
+    }
+
+    #[test]
+    fn gateway_mode_skips_firewall_and_fails_closed_without_pairing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = env_in(tmp.path(), Settings { use_gateway: true, ..Settings::default() });
+        let plan = plan(&env, true, &|_| {});
+        assert!(!plan.change_firewall);
+        assert!(plan.gateway.is_some());
+        assert!(!is_announced(&env));
+        assert!(matches!(open_up(&env, &plan, &|_| {}), Err(e) if e.to_string().contains("gateway.json")));
+    }
+
+    #[test]
     fn only_the_public_pcp_endpoint_is_eligible_for_the_list() {
         let tmp = tempfile::tempdir().unwrap();
         let mut env = env_in(tmp.path(), Settings::default());
@@ -1337,14 +1530,14 @@ mod tests {
             port: 27017,
             mapping: Some(mapping),
         };
-        store(&env, &Saved { approval: approval(&env), open: Some(open.clone()) }).unwrap();
+        store(&env, &Saved { gateway: None, approval: approval(&env), open: Some(open.clone()) }).unwrap();
         assert_eq!(current(&env), Some(open));
         assert!(is_announced(&env));
         env.settings.listed = false;
         assert!(!is_announced(&env));
         env.settings.listed = true;
         let invite = Opening { discover: false, address: "123456789012".into(), port: 27017, mapping: None };
-        store(&env, &Saved { approval: approval(&env), open: Some(invite) }).unwrap();
+        store(&env, &Saved { gateway: None, approval: approval(&env), open: Some(invite) }).unwrap();
         assert!(!is_announced(&env));
         let mut saved = load(&env);
         saved.open.as_mut().unwrap().discover = true;
@@ -1363,7 +1556,7 @@ mod tests {
         // Forwarded by hand, so closing has nothing to ask the router.
         let open =
             Opening { discover: false, address: "51.235.8.110:27017".into(), port: 27017, mapping: None };
-        store(&env, &Saved { approval: approval(&env), open: Some(open.clone()) }).unwrap();
+        store(&env, &Saved { gateway: None, approval: approval(&env), open: Some(open.clone()) }).unwrap();
         assert_eq!(current(&env), Some(open));
         close(&env, &|_| {});
         assert_eq!((current(&env), load(&env).approval.is_some()), (None, true));
@@ -1399,13 +1592,13 @@ mod tests {
         let env = env_in(tmp.path(), Settings::default());
         let open =
             Opening { discover: false, address: "51.235.8.110:27017".into(), port: 27017, mapping: None };
-        store(&env, &Saved { approval: approval(&env), open: Some(open.clone()) }).unwrap();
+        store(&env, &Saved { gateway: None, approval: approval(&env), open: Some(open.clone()) }).unwrap();
         let held = fsutil::open_alone(&file(&env)).unwrap();
         let error = close_port(&env, &|_| {}).unwrap_err();
         assert!(error.contains("could not be looked up"), "{error}");
         assert!(keep_open(&env, &|_| {}).is_err());
         drop(held);
-        assert_eq!(load(&env), Saved { approval: approval(&env), open: Some(open) });
+        assert_eq!(load(&env), Saved { gateway: None, approval: approval(&env), open: Some(open) });
     }
 
     #[test]
@@ -1477,7 +1670,7 @@ mod tests {
         };
         let renewed = renew(&router, &open, &mapping, 27017, now() + 9, || None).unwrap();
 
-        store(&env, &Saved { approval: approval(&env), open: Some(open.clone()) }).unwrap();
+        store(&env, &Saved { gateway: None, approval: approval(&env), open: Some(open.clone()) }).unwrap();
         assert_eq!(note_renewed(&env, &open, &renewed, Some(&router)), Ok(true));
         assert_eq!((load(&env).open, ports()), (Some(renewed.clone()), vec![27017]));
 
@@ -1491,7 +1684,7 @@ mod tests {
         drop(held);
         assert_eq!((load(&env).open, ports()), (Some(renewed.clone()), vec![27017]));
 
-        store(&env, &Saved { approval: approval(&env), open: None }).unwrap();
+        store(&env, &Saved { gateway: None, approval: approval(&env), open: None }).unwrap();
         assert_eq!(note_renewed(&env, &open, &renewed, Some(&router)), Ok(false));
         assert_eq!((load(&env).open, ports()), (None, vec![]));
     }
@@ -1510,7 +1703,7 @@ mod tests {
         assert_eq!(server::status(&env).state, State::Starting);
         let open =
             Opening { discover: false, address: format!("{PUBLIC}:27017"), port: 27017, mapping: None };
-        store(&env, &Saved { approval: approval(&env), open: Some(open.clone()) }).unwrap();
+        store(&env, &Saved { gateway: None, approval: approval(&env), open: Some(open.clone()) }).unwrap();
 
         let error = start_at_home(&env, &|_| {}).unwrap_err().to_string();
         assert!(error.contains("already running"), "{error}");
@@ -1541,7 +1734,7 @@ mod tests {
         ] {
             let mapping = Some(Mapping { external: 27017, opened_at: now(), lease: 0, way: Way::Upnp });
             let open = Some(Opening { discover: false, address: address.into(), port: 27017, mapping });
-            store(&env, &Saved { approval: approval(&env), open: open.clone() }).unwrap();
+            store(&env, &Saved { gateway: None, approval: approval(&env), open: open.clone() }).unwrap();
             assert_eq!(current(&env).is_some(), shown, "{address}");
             assert_eq!(load(&env).open, open, "still known, so that Stop closes the port");
         }

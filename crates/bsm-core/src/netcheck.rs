@@ -366,7 +366,8 @@ pub fn check(env: &Env, log: &dyn Fn(&str)) -> Report {
     let firewall = firewall_for(&env.client_exe());
     let open = crate::public::current(env).filter(|_| status.state != crate::server::State::Stopped);
     let mut masters = Vec::new();
-    let announced = crate::public::is_announced(env);
+    let announced = crate::public::is_announced(env)
+        || (env.settings.listed && crate::public::gateway_latency(env).is_some());
     if let Some(endpoint) =
         open.as_ref().filter(|_| announced).and_then(|o| o.address.parse::<std::net::SocketAddrV4>().ok())
     {

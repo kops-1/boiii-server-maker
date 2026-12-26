@@ -4,6 +4,9 @@
 #   cargo deny check
 
 [graph]
+# The gateway is also shipped for Linux. The workflow checks it for that apart,
+# with --manifest-path crates/bsm-gateway/Cargo.toml --target x86_64-unknown-linux-musl:
+# here the whole workspace would count, with the window's Linux-only packages.
 targets = ["x86_64-pc-windows-msvc"]
 
 [advisories]

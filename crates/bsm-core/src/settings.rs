@@ -86,6 +86,10 @@ pub struct Settings {
     pub port_forwarded: bool,
     /// Show the server in BOIII's server list while it is public.
     pub listed: bool,
+    /// Use an explicitly paired public UDP gateway for Go public.
+    pub use_gateway: bool,
+    /// Permit built-in community routes on explicit desktop public starts.
+    pub allow_community_gateway: bool,
     /// Remember BSM's own confirmation for repeat public starts.
     pub remember_public: bool,
     /// Write each finished game (round, kills, points per player) to the scoreboard.
@@ -259,6 +263,8 @@ impl Settings {
             port_forwarded: d.port_forwarded,
             // The running server is told at once.
             listed: d.listed,
+            use_gateway: d.use_gateway,
+            allow_community_gateway: d.allow_community_gateway,
             remember_public: d.remember_public,
             presets: d.presets,
             continue_save: d.continue_save,
@@ -401,6 +407,8 @@ impl Default for Settings {
             rotation: Vec::new(),
             port_forwarded: false,
             listed: true,
+            use_gateway: false,
+            allow_community_gateway: true,
             remember_public: true,
             scoreboard: true,
             autosave: false,
