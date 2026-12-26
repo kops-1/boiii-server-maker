@@ -147,6 +147,9 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw "it overwrote an existing gateway" }
           & $exe init 203.0.113.10:41000 41000
           if ($LASTEXITCODE -eq 0) { throw "it accepted one port twice" }
+          # The runner ends a PowerShell step with "exit $LASTEXITCODE". The last
+          # command was meant to fail, so this step would fail with it.
+          $global:LASTEXITCODE = 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-packages
