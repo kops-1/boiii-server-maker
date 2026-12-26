@@ -10,6 +10,8 @@ pub const SIDE: Color32 = Color32::from_rgb(13, 16, 23);
 pub const WELL: Color32 = Color32::from_rgb(20, 25, 34);
 pub const CARD: Color32 = Color32::from_rgb(27, 33, 44);
 pub const FIELD: Color32 = Color32::from_rgb(38, 46, 61);
+/// Around what can be typed into: FIELD alone is hardly seen on a card.
+pub const FIELD_BORDER: Color32 = Color32::from_rgb(110, 122, 146);
 pub const LINE: Color32 = Color32::from_rgb(58, 68, 88);
 
 // Text.
@@ -21,6 +23,17 @@ pub const ACCENT: Color32 = Color32::from_rgb(58, 134, 255);
 pub const GOOD: Color32 = Color32::from_rgb(52, 199, 123);
 pub const WARN: Color32 = Color32::from_rgb(240, 180, 60);
 pub const BAD: Color32 = Color32::from_rgb(235, 87, 87);
+/// How much of its colour is behind the text of a chip.
+pub const CHIP_FILL: f32 = 0.15;
+
+/// The colour of a chip's text. Red and blue are too dark on their own tint.
+pub fn chip_text(color: Color32) -> Color32 {
+    match color {
+        BAD => Color32::from_rgb(245, 115, 115),
+        ACCENT => Color32::from_rgb(90, 155, 255),
+        other => other,
+    }
+}
 // Darker ones for buttons, so that white text on them can be read.
 pub const ACCENT_BUTTON: Color32 = Color32::from_rgb(38, 106, 218);
 pub const GOOD_BUTTON: Color32 = Color32::from_rgb(24, 128, 74);
@@ -130,4 +143,68 @@ pub fn apply_style(ctx: &egui::Context) {
         s.spacing.interact_size.y = 30.0;
         s.spacing.combo_width = 260.0;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How bright it is, as the WCAG counts it.
+    fn luminance(color: Color32) -> f64 {
+        let part = |value: u8| {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(color.r()) + 0.7152 * part(color.g()) + 0.0722 * part(color.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// `top`, partly see-through, on `below`.
+    fn over(top: Color32, below: Color32) -> Color32 {
+        let rest = 1.0 - f64::from(top.a()) / 255.0;
+        let mix = |top: u8, under: u8| (f64::from(top) + f64::from(under) * rest).round() as u8;
+        Color32::from_rgb(mix(top.r(), below.r()), mix(top.g(), below.g()), mix(top.b(), below.b()))
+    }
+
+    #[test]
+    fn text_can_be_read_and_fields_can_be_seen() {
+        let readable = |what: &str, text: Color32, ground: Color32| {
+            let contrast = contrast(text, ground);
+            assert!(contrast >= 4.5, "{what}: {contrast:.2}");
+        };
+        for (what, color) in [
+            ("ink", INK),
+            ("muted", MUTED),
+            ("blue", ACCENT),
+            ("green", GOOD),
+            ("yellow", WARN),
+            ("red", BAD),
+        ] {
+            for ground in [CARD, WELL] {
+                let chip = over(color.gamma_multiply(CHIP_FILL), ground);
+                readable(&format!("chip, {what}"), chip_text(color), chip);
+            }
+        }
+        for ground in [BG, SIDE, WELL, CARD, FIELD, HIGHLIGHT] {
+            readable("text", INK, ground);
+        }
+        for ground in [BG, SIDE, WELL, CARD, FIELD] {
+            readable("hints and examples", MUTED, ground);
+        }
+        for button in [ACCENT_BUTTON, GOOD_BUTTON, BAD_BUTTON] {
+            readable("buttons", Color32::WHITE, button);
+        }
+        for ground in [CARD, WELL, BG] {
+            let contrast = contrast(FIELD_BORDER, ground);
+            assert!(contrast >= 3.0, "fields: {contrast:.2}");
+        }
+    }
 }

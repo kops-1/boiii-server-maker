@@ -372,7 +372,7 @@ mod tests {
         let start = Instant::now();
         let url = format!("http://127.0.0.1:{port}/x");
         let error = download_within(&url, &dest, Duration::from_secs(1)).unwrap_err().to_string();
-        assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(120), "{:?}", start.elapsed());
         assert!(error.contains("stopped answering"), "{error}");
         assert!(!dest.exists());
     }

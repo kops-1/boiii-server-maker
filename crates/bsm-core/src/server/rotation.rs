@@ -105,6 +105,11 @@ pub(super) fn rotation_length(env: &Env) -> Result<Option<usize>> {
     Ok(tool_rotates(&sel).then_some(1 + sel.more.len()))
 }
 
+/// Whether another map can take the place of one that does not start.
+pub(crate) fn has_next_map(env: &Env) -> bool {
+    matches!(rotation_length(env), Ok(Some(_)))
+}
+
 /// Starts the stopped server on the next of so many maps.
 pub(super) fn start_next_map(env: &Env, maps: usize, log: &dyn Fn(&str)) -> Result<()> {
     first_that_starts(rotation_index(env), maps, log, |index| {

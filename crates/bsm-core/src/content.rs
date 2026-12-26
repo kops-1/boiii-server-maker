@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::fsutil;
+use crate::paths::norm;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,7 +122,58 @@ pub struct Item {
     pub path: PathBuf,
 }
 
+/// Random choices for the host's maps and rule sets.
+pub fn random_pick<T>(pool: &[T]) -> Option<&T> {
+    if pool.is_empty() {
+        return None;
+    }
+    let draw = u128::from_le_bytes(crate::rcon::random().ok()?);
+    pool.get((draw % pool.len() as u128) as usize)
+}
+
+/// Keep the chosen opener. Never add a Workshop download to a tour.
+pub fn three_map_tour(maps: &[Item], opener: &str) -> Option<Vec<String>> {
+    if !maps.iter().any(|m| m.kind == Kind::OfficialMap && m.name == opener) {
+        return None;
+    }
+    let mut pool: Vec<_> =
+        maps.iter().filter(|m| m.kind == Kind::OfficialMap && m.name != opener).map(|m| &m.name).collect();
+    let second = *random_pick(&pool)?;
+    pool.retain(|name| *name != second);
+    let third = *random_pick(&pool)?;
+    Some(vec![opener.to_owned(), second.clone(), third.clone()])
+}
+
+/// Pick an installed alternative. Without an explicit rotation, only
+/// official maps are eligible so a random pick never adds Workshop content.
+pub fn surprise(maps: &[Item], current: &str, rotation: &[String], last: Option<&str>) -> Option<String> {
+    let mut pool: Vec<_> = maps
+        .iter()
+        .filter(|m| {
+            m.name != current
+                && if rotation.is_empty() {
+                    m.kind == Kind::OfficialMap
+                } else {
+                    m.kind != Kind::Mod && rotation.contains(&m.name)
+                }
+        })
+        .map(|m| &m.name)
+        .collect();
+    if pool.iter().any(|m| Some(m.as_str()) != last) {
+        pool.retain(|m| Some(m.as_str()) != last);
+    }
+    random_pick(&pool).map(|name| (*name).clone())
+}
+
 impl Item {
+    /// The file without which it cannot be played.
+    pub fn main_file(&self) -> String {
+        match self.kind {
+            Kind::Mod => "core_mod.ff".into(),
+            _ => format!("{}.ff", self.name),
+        }
+    }
+
     /// Text for lists: `zm_town - TOWN REIMAGINED (workshop)`.
     pub fn label(&self) -> String {
         match self.kind {
@@ -250,7 +302,9 @@ pub fn scan(game_dir: Option<&Path>, server_zone: &Path, libraries: &[PathBuf]) 
     }
     // The library the game is in, also when Steam itself was not found.
     let own_library = game_dir.and_then(|g| g.parent()?.parent()?.parent());
-    for lib in libraries.iter().map(PathBuf::as_path).chain(own_library) {
+    // It goes first: Steam keeps the Workshop of a game beside the game. Another
+    // library can have an old copy.
+    for lib in own_library.into_iter().chain(libraries.iter().map(PathBuf::as_path)) {
         roots.push((
             lib.join("steamapps").join("workshop").join("content").join(crate::steam::APP_BO3.to_string()),
             false,
@@ -295,28 +349,23 @@ pub fn server_link(server_dir: &Path, item: &Item) -> PathBuf {
 
 /// Makes every workshop map and mod reachable from the server folder through
 /// a link. The content itself stays where Steam put it; nothing is copied.
-/// A link left pointing at a folder that no longer exists (the Steam library
-/// was moved, or the item was reinstalled elsewhere) is replaced.
+/// A link is made again when its folder no longer exists (the Steam library was
+/// moved, or the item was reinstalled elsewhere) or does not have the item, and
+/// when it leads to the Workshop folder of another Steam library: that is an old
+/// copy, which Steam does not update. Links to any other place stay.
 /// Returns how many links were created or replaced.
 pub fn link_workshop(server_dir: &Path, content: &Content, log: &dyn Fn(&str)) -> u32 {
     let mut created = 0;
     for item in content.workshop_items() {
         let link = server_link(server_dir, item);
         if fs::symlink_metadata(&link).is_ok() {
-            // Already there: a working link, a link to another folder that
-            // still exists, or a real folder the user made. Those stay.
-            match fsutil::remove_dangling_link(&link) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(e) => {
-                    log(&format!("  note: could not replace a broken link: {e}"));
-                    continue;
-                }
+            let Some(why) = outdated_link(&link, item) else { continue };
+            // Only the link goes; what it leads to stays.
+            if let Err(e) = fs::remove_dir(&link) {
+                log(&format!("  note: could not replace an old link ({}): {e}", link.display()));
+                continue;
             }
-            log(&format!(
-                "  Replaced a broken link for \"{}\" (its old folder no longer exists).",
-                item.title
-            ));
+            log(&format!("  Replaced {why} for \"{}\".", item.title));
         }
         match fsutil::make_junction(&item.path, &link) {
             Ok(()) => created += 1,
@@ -324,6 +373,29 @@ pub fn link_workshop(server_dir: &Path, content: &Content, log: &dyn Fn(&str)) -
         }
     }
     created
+}
+
+/// What is wrong with a link in the server folder, if it has to be made again.
+/// A working link to a place of the user's choice stays, and so does a real folder.
+fn outdated_link(link: &Path, item: &Item) -> Option<&'static str> {
+    let target = fsutil::link_target(link).filter(|_| fsutil::is_reparse_point(link))?;
+    if !target.is_dir() {
+        return Some("a broken link (its old folder no longer exists)");
+    }
+    if !target.join(item.main_file()).is_file() {
+        return Some("a link to a folder without its files");
+    }
+    let in_workshop = |path: &Path| {
+        let content = format!(r"\steamapps\workshop\content\{}\", crate::steam::APP_BO3);
+        norm(path).contains(&content)
+    };
+    let other = in_workshop(&target) && in_workshop(&item.path) && !same_folder(&target, &item.path);
+    other.then_some("a link to an old copy in another Steam library")
+}
+
+/// The same folder, also by another name.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    norm(a) == norm(b) || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// What the server is asked to run.
@@ -436,7 +508,6 @@ pub fn select_list(content: &Content, maps: &[String], mod_id: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paths::norm;
 
     fn workshop_item(
         root: &Path,
@@ -652,9 +723,86 @@ mod tests {
         assert!(link.join("zm_10.ff").is_file());
         assert!(lines.borrow().iter().any(|l| l.contains("broken link") && l.contains("Map 10")));
         let kept = fsutil::link_target(&server.join("usermaps").join("20").join("zone")).unwrap();
-        assert_eq!(norm(&kept), norm(&other), "a link to a folder that exists is the user's choice");
+        assert_eq!(
+            norm(&kept),
+            norm(&other),
+            "a link to a folder of the user's with the map is their choice"
+        );
         assert_eq!(fs::read(real.join("keep.txt")).unwrap(), b"mine", "real folders are never touched");
         assert!(!fsutil::is_reparse_point(&real));
+    }
+
+    #[test]
+    fn a_link_to_an_old_copy_is_made_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = |name: &str| tmp.path().join(name);
+        let workshop = |name: &str| library(name).join(r"steamapps\workshop\content\311210");
+        let server = tmp.path().join("server");
+        let link = |parent: &str, id: &str| server.join(parent).join(id).join("zone");
+
+        // The library was copied to a new drive, and the game is in the new one.
+        let old = workshop_item(&workshop("old"), "10", "map", "zm_10", "Map 10", true);
+        workshop_item(&workshop("new"), "10", "map", "zm_10", "Map 10", true);
+        workshop_item(&workshop("new"), "20", "mod", "mod_20", "Mod 20", true);
+        let game = library("new").join(r"steamapps\common\game");
+        fs::create_dir_all(&game).unwrap();
+        fsutil::make_junction(&old, &link("usermaps", "10")).unwrap();
+        // A folder that is there, but does not have the mod.
+        let empty = tmp.path().join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        fsutil::make_junction(&empty, &link("mods", "20")).unwrap();
+
+        let c = scan(Some(&game), &server.join("zone"), &[library("old"), library("new")]);
+        assert_eq!(link_workshop(&server, &c, &|_| {}), 2);
+        for (parent, id) in [("usermaps", "10"), ("mods", "20")] {
+            let target = fsutil::link_target(&link(parent, id)).unwrap();
+            assert_eq!(norm(&target), norm(&workshop("new").join(id)));
+        }
+        assert!(old.join("zm_10.ff").is_file() && empty.is_dir(), "only the links went");
+        assert_eq!(link_workshop(&server, &c, &|_| {}), 0, "once is enough");
+    }
+
+    #[test]
+    fn tour_needs_three_distinct_installed_official_maps() {
+        let map = |name: &str, kind| Item {
+            kind,
+            name: name.into(),
+            title: String::new(),
+            id: String::new(),
+            path: PathBuf::new(),
+        };
+        let mut maps = vec![
+            map("a", Kind::OfficialMap),
+            map("b", Kind::OfficialMap),
+            map("b", Kind::OfficialMap),
+            map("mod", Kind::WorkshopMap),
+        ];
+        assert!(three_map_tour(&maps, "a").is_none());
+        maps.push(map("c", Kind::OfficialMap));
+        assert!(three_map_tour(&maps, "mod").is_none());
+        for _ in 0..12 {
+            let mut tour = three_map_tour(&maps, "a").unwrap();
+            assert_eq!(tour[0], "a");
+            tour.sort();
+            assert_eq!(tour, ["a", "b", "c"]);
+        }
+    }
+
+    #[test]
+    fn surprise_respects_the_rotation_and_skips_repeats() {
+        let map = |name: &str, kind| Item {
+            kind,
+            name: name.into(),
+            id: String::new(),
+            title: String::new(),
+            path: PathBuf::new(),
+        };
+        let maps = [map("a", Kind::OfficialMap), map("b", Kind::OfficialMap), map("c", Kind::WorkshopMap)];
+        assert_eq!(surprise(&maps, "a", &[], None).as_deref(), Some("b"));
+        let list = ["b".into(), "c".into(), "absent".into()];
+        assert_eq!(surprise(&maps, "a", &list, Some("b")).as_deref(), Some("c"));
+        assert_eq!(surprise(&maps, "a", &list[..1], Some("b")).as_deref(), Some("b"));
+        assert_eq!(surprise(&maps, "a", &list[2..], None), None);
     }
 
     #[test]

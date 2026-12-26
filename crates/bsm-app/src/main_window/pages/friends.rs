@@ -1,7 +1,7 @@
 //! Friends tab: invite commands, tunnel address and the network check.
 
 use crate::actions::Action;
-use crate::i18n::{t, tl};
+use crate::i18n::{tl, tlf};
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, App};
@@ -14,24 +14,29 @@ const PUBLIC_HINT: &str =
     "Starts the server, lets players through the Windows Firewall and asks your router to \
     open the port. You are asked before anything changes, and Stop server closes the port again.";
 
+const FRIENDS_ONLY_HINT: &str =
+    "No port could be opened for this server (common on 4G/5G), so this is the way \
+    in: friends add the code once in BOIII's launcher under Friends, and join in the game under \
+    Social > Friends. It stays the same. The game goes straight from their PC to yours.";
+
+const INVITE_FRIENDS_HINT: &str =
+    "Whoever is in the game now gets a message, and the server into their list.";
+
 const LOOKED_AFTER_HINT: &str = "This program keeps the PC awake and the port open, and starts the server \
     again after a crash. You can close the window: it asks, and goes on in the background.";
 
-const TUNNEL_HINT: &str = "For friends over the internet when your provider shares one public address \
-    (4G/5G) and you do not use a VPN: a free UDP tunnel such as playit.gg, pointing to 127.0.0.1 and \
-    your server port.";
+const TUNNEL_HINT: &str = "Optional, for when no port can be opened. A tunnel that is switched on is used instead of a direct connection: it has an address of its own and keeps the server out of BOIII's list.";
 
 const NET_CHECK_HINT: &str =
     "Looks at the firewall, your public address and the BOIII server list. Changes nothing.";
 
-const LIST_HINT: &str = "While the server is public, everybody can find it in the game. Off: only people \
-    with your invite.";
+const LIST_HINT: &str = "Ask BOIII to list the server publicly. Turning this off stops announcements. Anyone with the address may still connect.";
 const FORWARDED_HINT: &str = "For a router without UPnP or NAT-PMP, after you have forwarded the server's \
     UDP port to this PC there. Go public then asks the router nothing.";
 const LIST_TUNNEL_HINT: &str = "Not with a tunnel: the list can only show the address of this PC.";
 
 const CANNOT_JOIN_HINT: &str =
-    "What does BOIII say to them, at the top of the screen or in the console (~ key)?";
+    "What does BOIII say to them, at the top of the screen or in the console (the key below Esc, ~)?";
 
 const MESSAGE_HINT: &str = "For somebody who has never joined: what they need, where to get the map and \
     the mod, and the command.";
@@ -65,6 +70,8 @@ impl App {
 
     fn public_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         self.public_state(ui, actions);
+        switch_row(ui, &mut self.settings.remember_public, "Remember Go public approval",
+            "Skip BSM confirmation on repeat starts with the same access settings. Windows may still ask for permission.");
         ui.add_space(8.0);
         // The list would show this PC's address, and the tunnel is not there.
         let tunnel = self.settings.tunnel_address().is_some();
@@ -90,7 +97,72 @@ impl App {
             }
             return;
         };
-        icon_label(ui, icons::DONE, &format!("Open to the internet at {}", open.address), 15.0, GOOD);
+        if let Some(code) = open.friend_code() {
+            if open.discover && self.settings.listed {
+                icon_label(ui, icons::PERSON, &tlf("Backup friend code: {}", &[code]), 15.0, INK);
+                muted(ui, "BOIII is trying public discovery without a port mapping. Friends can also add this code in the BOIII launcher.");
+            } else {
+                icon_label(ui, icons::PERSON, &tlf("Unlisted. Friend code: {}", &[code]), 15.0, INK);
+                muted(ui, FRIENDS_ONLY_HINT);
+            }
+            ui.add_space(4.0);
+            if !self.code_works {
+                let text = "BOIII's master server does not know the code yet, so friends cannot use it. Trying again \
+                            automatically.";
+                paragraph(ui, text, 14.0, WARN);
+            }
+            ui.horizontal(|ui| {
+                if button_if(ui, self.code_works, icons::COPY, "Copy friend code").clicked() {
+                    actions.push(Action::Copy(code.into(), "Friend code"));
+                }
+                if button_if(ui, idle && self.code_works, icons::PERSON, "Invite my BOIII friends").clicked()
+                {
+                    actions.push(Action::InviteFriends);
+                }
+                muted_beside(ui, INVITE_FRIENDS_HINT);
+            });
+            ui.add_space(4.0);
+        } else {
+            icon_label(ui, icons::PUBLIC, &format!("Server address: {}", open.address), 15.0, INK);
+        }
+        if self.settings.listed
+            && self.settings.tunnel_address().is_none()
+            && (open.discover || open.friend_code().is_none())
+        {
+            muted(
+                    ui,
+                    match self.listing.state {
+                        Some(netcheck::Listing::Listed) => {
+                            "BOIII returned this server in its Internet list."
+                        }
+                        Some(netcheck::Listing::Missing) => {
+                            "The address is missing from BOIII's list. Checking again automatically."
+                        }
+                        Some(netcheck::Listing::NoReply) => "BOIII lists a port at your public IP. This PC could not get a game reply there. Retrying automatically.",
+                        Some(netcheck::Listing::Unverified) => "Could not match the server on BOIII's list. Your carrier may block this check. Retrying automatically.",
+                        Some(netcheck::Listing::Unavailable) => {
+                            "BOIII's list is unavailable. Checking again automatically."
+                        }
+                        None => "Checking BOIII's Internet list...",
+                    },
+                );
+            muted(
+                ui,
+                if self.listing.listed_after_join {
+                    "A player joined from a different public IP this session. BOIII returned the server on a fresh list check. The join method is unknown."
+                } else if self.listing.saw_join() {
+                    "A player joined from a different public IP this session. A public listing is still unverified."
+                } else if self.players_error.is_some() {
+                    "BOIII player status is unavailable. Checking again automatically."
+                } else if self.players.iter().any(|p| p.connected_public_peer()) {
+                    "A player is connected from a public IP. BOIII does not report which join method they used."
+                } else if self.players.iter().any(|p| p.ping.is_some()) {
+                    "Players are connected. Who comes with the friend code cannot be told from somebody at home."
+                } else {
+                    "No player connection from a public IP detected yet."
+                },
+            );
+        }
         muted(ui, LOOKED_AFTER_HINT);
         ui.add_space(4.0);
         if button_if(ui, idle, icons::PUBLIC_OFF, "Close to the internet").clicked() {
@@ -99,7 +171,14 @@ impl App {
     }
 
     fn invite_card(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        muted(ui, "Friends open the game console with the ~ key and paste this:");
+        muted(
+            ui,
+            if self.friend_code().is_some() {
+                "Send this to your friends:"
+            } else {
+                "Friends open the game console with the key below Esc (~) and paste this:"
+            },
+        );
         inset(ui, |ui| {
             let copy = |ui: &mut egui::Ui| {
                 if button(ui, icons::COPY, "Copy").clicked() {
@@ -108,7 +187,9 @@ impl App {
             };
             split(ui, copy, |ui| {
                 let command = RichText::new(self.invite()).monospace().size(15.0);
-                ui.add(egui::Label::new(command).truncate());
+                // The command is known by its start; what to do with a code is not.
+                let label = egui::Label::new(command);
+                ui.add(if self.friend_code().is_some() { label.wrap() } else { label.truncate() });
             });
         });
         if let Some(limit) = self.limit_of_invite() {
@@ -119,7 +200,7 @@ impl App {
             };
             split(ui, go, |ui| {
                 named(icon_label(ui, icons::WARNING, "", 15.0, WARN), "Warning");
-                ui.add(egui::Label::new(RichText::new(limit).color(WARN).size(14.0)).wrap());
+                wrapped(ui, limit, 14.0, WARN);
             });
         }
         ui.horizontal(|ui| {
@@ -153,8 +234,11 @@ impl App {
                 {
                     actions.push(Action::Copy(command.clone(), "Command"));
                 }
-                ui.label(RichText::new(command).monospace());
-                muted(ui, &tl(address_note(address.kind)));
+                // Below each other: a long password leaves no room beside it.
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(RichText::new(command).monospace()).wrap());
+                    muted(ui, address_note(address.kind));
+                });
             });
         }
     }
@@ -162,13 +246,19 @@ impl App {
     fn cannot_join_card(&self, ui: &mut egui::Ui) {
         muted(ui, CANNOT_JOIN_HINT);
         ui.add_space(4.0);
-        let reach = Reach::of(&self.settings, self.running(), self.open_to_internet().is_some());
+        let open = self.open_to_internet().map(|open| open.address.as_str());
+        let reach = Reach::of(&self.settings, self.running(), open);
         let needed = self.needed_by_players();
         for obstacle in joining::obstacles(&self.settings, self.server_port(), reach, &needed) {
-            let seen = RichText::new(obstacle.seen).size(14.5).color(INK);
-            egui::CollapsingHeader::new(seen)
+            let seen = RichText::new(line(obstacle.seen)).size(14.5).color(INK);
+            let shown = egui::CollapsingHeader::new(seen)
                 .id_salt(obstacle.seen)
-                .show(ui, |ui| ui.add(egui::Label::new(RichText::new(&obstacle.help).size(14.5)).wrap()));
+                .show(ui, |ui| paragraph(ui, &obstacle.help, 14.5, ui.visuals().text_color()));
+            // egui does not show where the keyboard is here.
+            let header = named(shown.header_response, obstacle.seen);
+            if header.has_focus() {
+                ui.painter().rect_stroke(header.rect, 7.0, egui::Stroke::new(1.5_f32, INK));
+            }
         }
     }
 
@@ -178,10 +268,10 @@ impl App {
             let address = egui::TextEdit::singleline(&mut self.settings.playit_address)
                 .desired_width(300.0)
                 .hint_text(example("name.joinmc.link:12345"));
-            named(ui.add(address), "Address of the playit.gg tunnel");
+            field(ui, true, address, "Address of the playit.gg tunnel");
             let valid = netcheck::normalize_tunnel(&self.settings.playit_address).is_some();
             if !self.settings.playit_address.trim().is_empty() && !valid {
-                ui.label(RichText::new(t("Needs the form host:port")).color(WARN));
+                ui.label(RichText::new(line("Needs the form host:port")).color(WARN));
             }
             if button(ui, icons::OPEN, "Open playit.gg").clicked() {
                 actions.push(Action::OpenUrl("https://playit.gg".into()));
@@ -192,8 +282,8 @@ impl App {
         switch_row(
             ui,
             &mut use_tunnel,
-            &t("Use the tunnel address in invites"),
-            &tl("Keep the tunnel program running while you host."),
+            "Use the tunnel address in invites",
+            "Keep the tunnel program running while you host.",
         );
         // A half-typed address is never used in invites.
         let valid = netcheck::normalize_tunnel(&self.settings.playit_address).is_some();
@@ -206,7 +296,7 @@ impl App {
                 actions.push(Action::NetCheck);
             }
             if self.net_check_running {
-                ui.add(egui::Spinner::new());
+                spinner(ui, 24.0);
                 muted(ui, &tl("This takes a few seconds."));
             } else {
                 muted_beside(ui, NET_CHECK_HINT);
@@ -219,7 +309,7 @@ impl App {
             ui.horizontal_top(|ui| {
                 let (icon, color, words) = level_badge(*level);
                 named(icon_label(ui, icon, "", 15.0, color), words);
-                ui.add(egui::Label::new(RichText::new(text).size(14.5)).wrap());
+                wrapped(ui, text, 14.5, ui.visuals().text_color());
             });
         }
     }

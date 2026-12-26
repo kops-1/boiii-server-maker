@@ -2,7 +2,7 @@
 //! header), plus one module per tab.
 
 use crate::actions::Action;
-use crate::i18n::{self, t, tf, tl};
+use crate::i18n::{self, t, tf, tl, tlf};
 use crate::shell::open_url;
 use crate::theme::*;
 use crate::widgets::*;
@@ -18,6 +18,7 @@ mod cheats;
 mod friends;
 mod graphics;
 mod host;
+pub(crate) use host::GameNight;
 mod hud_style;
 mod ingame;
 mod log;
@@ -25,6 +26,7 @@ mod maps;
 mod mods;
 mod players;
 mod rules;
+pub(crate) use rules::QuickPlay;
 mod scores;
 mod setup;
 
@@ -32,7 +34,7 @@ pub use maps::Picker;
 
 const GO_PUBLIC_HINT: &str =
     "Starts the server and opens it to the internet, so people outside your home can \
-    join. Asks before it changes anything.";
+    join. Windows may ask for firewall permission.";
 
 /// The pages in the order of the sidebar. The gap keeps the ones about the
 /// game apart from the ones about the server.
@@ -49,9 +51,14 @@ const TABS: [(Tab, char, &str, &str); 11] = [
     (Tab::Setup, icons::SETUP, "Setup", "Files, folders, repair"),
     (Tab::Log, icons::LOG, "Log", "What happened, and the server console"),
 ];
+fn basic_tab(tab: Tab) -> bool {
+    matches!(tab, Tab::Host | Tab::Rules | Tab::Friends | Tab::Scores | Tab::Setup)
+}
+
 const GAP_BEFORE: [Tab; 2] = [Tab::Friends, Tab::Setup];
 
 const HEADER_HEIGHT: f32 = 142.0;
+const HEADER_MARGIN: egui::Vec2 = egui::vec2(18.0, 13.0);
 
 /// What the header says about the server: one word, its colour and icon.
 struct StatusLine {
@@ -64,9 +71,9 @@ struct StatusLine {
 fn duration_text(seconds: u64) -> String {
     let minutes = seconds / 60;
     match (minutes / (24 * 60), minutes / 60 % 24, minutes % 60) {
-        (0, 0, m) => format!("{m} min"),
-        (0, h, m) => format!("{h} h {m} min"),
-        (d, h, _) => format!("{d} d {h} h"),
+        (0, 0, m) => tlf("{} min", &[&m.to_string()]),
+        (0, h, m) => tlf("{} h {} min", &[&h.to_string(), &m.to_string()]),
+        (d, h, _) => tlf("{} d {} h", &[&d.to_string(), &h.to_string()]),
     }
 }
 
@@ -97,20 +104,14 @@ impl App {
             ui.add_space(14.0);
 
             ui.spacing_mut().item_spacing.y = 3.0;
-            for (number, (tab, icon, label, hint)) in TABS.into_iter().enumerate() {
-                if GAP_BEFORE.contains(&tab) {
-                    ui.add_space(12.0);
-                }
-                let hint = match number + 1 {
-                    key @ ..=9 => format!("{hint} (Ctrl+{key})"),
-                    _ => hint.to_string(),
-                };
-                if self.nav_entry(ui, tab, icon, label).on_hover_text(hint).clicked() {
-                    self.go_to(ctx, tab);
-                }
-            }
+            // What is at the bottom comes last, and has its room set aside.
+            let bottom = ui.id().with("bottom");
+            let taken: f32 = ui.data(|d| d.get_temp(bottom)).unwrap_or(60.0);
+            let pages = egui::ScrollArea::vertical().max_height(ui.available_height() - taken - 6.0);
+            // Dragging would make it a stop for the Tab key.
+            pages.drag_to_scroll(false).show(ui, |ui| self.nav_entries(ui, ctx));
 
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            let below = ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 ui.label(RichText::new(tf("Version {}", &[VERSION])).color(MUTED).size(12.5));
                 // The window's language; takes effect at once.
                 ui.horizontal(|ui| {
@@ -122,12 +123,54 @@ impl App {
                 });
                 if let Some(version) = &self.update {
                     let out = button(ui, icons::DOWNLOAD, &format!("{version} is out"));
-                    if out.on_hover_text(format!("Opens its page. {}", update::HOW)).clicked() {
+                    if out.on_hover(&tlf("Opens its page. {}", &[update::HOW])).clicked() {
                         open_url(&update::page());
                     }
                 }
             });
+            ui.data_mut(|d| d.insert_temp(bottom, below.response.rect.height()));
         });
+    }
+
+    fn nav_entries(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Chosen with the keyboard, the page may be out of sight in the list.
+        let open = ui.id().with("open");
+        let now = Some(self.tab);
+        let before = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(open), now));
+        for (number, (tab, icon, label, hint)) in TABS.into_iter().enumerate() {
+            // Keep a page reached via a shortcut or an error link visible.
+            if !self.settings.show_all_tools
+                && !basic_tab(tab)
+                && self.tab != tab
+                && !(tab == Tab::Mods && !self.script_errors.is_empty())
+            {
+                continue;
+            }
+            if GAP_BEFORE.contains(&tab) {
+                ui.add_space(12.0);
+            }
+            let hint = match number + 1 {
+                key @ ..=9 => format!("{} (Ctrl+{key})", tl(hint)),
+                _ => hint.to_string(),
+            };
+            let entry = self.nav_entry(ui, tab, icon, label);
+            if before != now && now == Some(tab) {
+                entry.scroll_to_me(None);
+            }
+            if entry.on_hover(&hint).clicked() {
+                self.go_to(ctx, tab);
+            }
+        }
+
+        ui.add_space(10.0);
+        let label = if self.settings.show_all_tools { "Simple view" } else { "Show all tools" };
+        if button(ui, icons::TUNE, label).clicked() {
+            self.settings.show_all_tools = !self.settings.show_all_tools;
+            if !self.settings.show_all_tools && !basic_tab(self.tab) {
+                self.go_to(ctx, Tab::Host);
+            }
+        }
+        follow_focus(ui);
     }
 
     fn nav_entry(&self, ui: &mut egui::Ui, tab: Tab, icon: char, label: &str) -> egui::Response {
@@ -135,7 +178,12 @@ impl App {
         let size = egui::vec2(ui.available_width(), 34.0);
         let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, label)
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                selected,
+                tl(label),
+            )
         });
         let fill = match (selected, response.hovered() || response.has_focus()) {
             (true, _) => HIGHLIGHT,
@@ -179,7 +227,7 @@ impl App {
             _ => None,
         };
         if let Some((text, color, words)) = mark {
-            response = named(response, &format!("{label}, {words}"));
+            response = named(response, &format!("{}, {}", tl(label), tl(&words)));
             let at = rect.right_center() - egui::vec2(16.0, 0.0);
             if text.is_empty() {
                 painter.circle_filled(at, 4.5, color);
@@ -219,13 +267,39 @@ impl App {
     }
 
     fn status_line(&self) -> StatusLine {
+        use bsm_core::netcheck::Listing;
         let line = |color, icon, headline| StatusLine { color, icon, headline };
         if let Some(culprit) = self.culprit() {
             return line(BAD, icons::ERROR, if culprit.how == How::Crash { "Crashed" } else { "No map" });
         }
         match self.status.as_ref().map(|s| s.state) {
             None => line(MUTED, icons::CLOCK, "Checking"),
-            Some(State::Running) if self.open_to_internet().is_some() => line(GOOD, icons::PUBLIC, "Public"),
+            Some(State::Running)
+                if self.friend_code().is_some()
+                    && !self.open_to_internet().is_some_and(|o| o.discover && self.settings.listed) =>
+            {
+                line(GOOD, icons::PUBLIC, "For friends")
+            }
+            Some(State::Running)
+                if self
+                    .open_to_internet()
+                    .is_some_and(|o| o.friend_code().is_some() && !(o.discover && self.settings.listed)) =>
+            {
+                line(WARN, icons::CLOCK, "Waiting for BOIII")
+            }
+            Some(State::Running) if self.open_to_internet().is_some() => {
+                if self.settings.tunnel_address().is_some() || !self.settings.listed {
+                    return line(GOOD, icons::PUBLIC, "Unlisted");
+                }
+                match self.listing.state {
+                    Some(Listing::Listed) => line(GOOD, icons::PUBLIC, "Listed"),
+                    Some(Listing::Missing) => line(WARN, icons::CLOCK, "Not listed yet"),
+                    Some(Listing::NoReply) => line(WARN, icons::CLOCK, "No query reply"),
+                    Some(Listing::Unverified) => line(WARN, icons::CLOCK, "List unverified"),
+                    Some(Listing::Unavailable) => line(WARN, icons::CLOCK, "List unavailable"),
+                    None => line(WARN, icons::CLOCK, "Checking list"),
+                }
+            }
             Some(State::Running) => line(GOOD, icons::DONE, "Running"),
             Some(State::Starting) => line(WARN, icons::CLOCK, "Starting"),
             Some(State::Stopped) => line(MUTED, icons::STOP, "Stopped"),
@@ -239,7 +313,12 @@ impl App {
         let playing = self.status.as_ref().filter(|_| self.running()).and_then(|s| s.info.get("mapname"));
         let map = playing.cloned().unwrap_or_else(|| self.settings.map.clone());
 
-        let size = egui::vec2(ui.available_width(), HEADER_HEIGHT);
+        let show_notice = self.open_to_internet().is_none() && self.busy.is_none();
+        // As high as its content was in the last frame: in a narrow window text
+        // and buttons take more lines.
+        let known = egui::Id::new("header height");
+        let height: f32 = ctx.data(|d| d.get_temp(known)).unwrap_or(HEADER_HEIGHT);
+        let size = egui::vec2(ui.available_width(), height.max(HEADER_HEIGHT));
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let rounding = Rounding::same(12.0);
         ui.painter().rect_filled(rect, rounding, CARD);
@@ -252,35 +331,51 @@ impl App {
         }
         ui.painter().rect_stroke(rect, rounding, Stroke::new(1.0_f32, LINE.gamma_multiply(0.45)));
 
-        let inner = rect.shrink2(egui::vec2(18.0, 13.0));
+        let inner = rect.shrink2(HEADER_MARGIN);
         // Not `allocate`: the card has its place already.
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
         let ui = &mut ui;
         ui.spacing_mut().item_spacing.y = 8.0;
         // The server's name, as players see it in the server list.
         let name = self.settings.server_name.trim();
-        let name = if name.is_empty() { t("Unnamed server") } else { name.to_string() };
+        let name = if name.is_empty() { t("Unnamed server") } else { line(&i18n::name(name)) };
         ui.add(egui::Label::new(RichText::new(name).size(24.0).strong().color(Color32::WHITE)).truncate());
-        ui.horizontal(|ui| {
-            ui.set_height(26.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(26.0);
             ui.spacing_mut().item_spacing.x = 7.0;
             let state = chip_with_text(ui, status.icon, status.headline, status.color).inner;
             announced(state, &format!("Server: {}", status.headline));
             self.header_facts(ui, &map);
         });
-        ui.horizontal(|ui| self.header_buttons(ui, actions));
+        ui.horizontal_wrapped(|ui| self.header_buttons(ui, actions));
+        if show_notice {
+            muted(
+                ui,
+                if self.pending_public.is_some() {
+                    "Waiting for Steam. Hosting will start automatically when the download finishes."
+                } else {
+                    "Go public gets missing files (about 5 GB), requests firewall and router access and shares your address. Anyone can join a listed server without a password. If blocked, only a friend code may be available."
+                },
+            );
+        }
+        let needed = ui.min_rect().height() + 2.0 * HEADER_MARGIN.y;
+        if (needed - height).abs() > 0.5 {
+            ctx.data_mut(|d| d.insert_temp(known, needed));
+            ctx.request_repaint();
+        }
     }
 
     /// What is going on, or the most important numbers.
     fn header_facts(&self, ui: &mut egui::Ui, map: &str) {
         if let Some(job) = &self.busy {
             // The newest line of the log says how far it is.
-            let job = t(job);
-            let text = match self.log.last().map(|l| l.trim().trim_start_matches("... ")) {
-                Some(line) if !line.is_empty() && !line.starts_with("---") => format!("{job}: {line}"),
-                _ => tf("{}...", &[&tl(self.busy.as_deref().unwrap_or_default())]),
+            let newest = self.log.last().map(|l| l.trim().trim_start_matches("... "));
+            let text = match newest.filter(|line| !line.is_empty() && !line.starts_with("---")) {
+                // The log is in English, so the whole reads from the left.
+                Some(line) => format!("{}: {line}", t(job)),
+                None => line(&format!("{}...", tl(job))),
             };
-            ui.add(egui::Spinner::new().size(18.0));
+            spinner(ui, 18.0);
             ui.add(egui::Label::new(RichText::new(text).color(INK).size(14.0)).truncate());
             return;
         }
@@ -291,21 +386,21 @@ impl App {
                 How::Mistake => "A mistake in a script ended the map. Nobody can join.",
                 How::GameError { .. } => "The game ended the map. Nobody can join.",
             };
-            ui.add(egui::Label::new(RichText::new(text).color(INK).size(14.0)).truncate());
+            ui.add(egui::Label::new(RichText::new(line(text)).color(INK).size(14.0)).truncate());
             return;
         }
         match status.state {
             State::Running => {
                 let info = |key: &str| status.info.get(key).cloned().unwrap_or_else(|| "?".into());
-                chip(ui, icons::MAP, &short(&self.discovery.map_title(map)), INK);
-                let players = format!("{} of {}", info("clients"), info("sv_maxclients"));
-                chip(ui, icons::PERSON, &players, INK).on_hover_text("Players in the game");
+                chip(ui, icons::MAP, &i18n::name(&short(&self.discovery.map_title(map))), INK);
+                let players = tlf("{} of {}", &[&info("clients"), &info("sv_maxclients")]);
+                chip(ui, icons::PERSON, &players, INK).on_hover("Players in the game");
                 if let Some(vitals) = &self.vitals {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
                     let up = duration_text(now.saturating_sub(vitals.started));
-                    chip(ui, icons::CLOCK, &up, INK).on_hover_text("Running since the last start");
+                    chip(ui, icons::CLOCK, &up, INK).on_hover("Running since the last start");
                     let memory = memory_text(vitals.memory);
-                    chip(ui, icons::MEMORY, &memory, INK).on_hover_text("Memory the server uses");
+                    chip(ui, icons::MEMORY, &memory, INK).on_hover("Memory the server uses");
                 }
             }
             State::Starting => {
@@ -314,18 +409,18 @@ impl App {
                     1 => "Loading the map, for a minute now.".into(),
                     n => format!("Loading the map, for {n} minutes now."),
                 };
-                ui.add(egui::Label::new(RichText::new(text).color(INK).size(14.0)).truncate());
+                ui.add(egui::Label::new(RichText::new(line(&text)).color(INK).size(14.0)).truncate());
             }
             State::Stopped => {
-                chip(ui, icons::MAP, &short(&self.discovery.map_title(map)), INK);
+                chip(ui, icons::MAP, &i18n::name(&short(&self.discovery.map_title(map))), INK);
                 if self.settings.rotation.len() > 1 {
                     let text = format!("{} maps", self.settings.rotation.len());
-                    chip(ui, icons::ROTATION, &text, INK).on_hover_text("Map rotation");
+                    chip(ui, icons::ROTATION, &text, INK).on_hover("Map rotation");
                 }
                 let room = format!("up to {}", self.settings.max_players);
-                chip(ui, icons::PERSON, &room, INK).on_hover_text("Room for players");
+                chip(ui, icons::PERSON, &room, INK).on_hover("Room for players");
                 if !self.settings.password.is_empty() {
-                    chip(ui, icons::KEY, "password", INK).on_hover_text("Players need the password");
+                    chip(ui, icons::KEY, "password", INK).on_hover("Players need the password");
                 }
             }
         }
@@ -339,26 +434,27 @@ impl App {
                 actions.push(action);
             }
         };
-        if self.running() {
+        if self.running() || self.retrying {
             push(big_button(ui, icons::STOP, "Stop server", BAD_BUTTON, idle).clicked(), Action::Stop);
         } else {
             push(big_button(ui, icons::PLAY, "Start server", GOOD_BUTTON, idle).clicked(), Action::Start);
         }
         if self.open_to_internet().is_none() {
-            let go = big_button(ui, icons::PUBLIC, "Go public", ACCENT_BUTTON, idle);
-            push(go.on_hover_text(GO_PUBLIC_HINT).clicked(), Action::GoPublic);
+            if self.pending_public.is_some() {
+                push(button(ui, icons::STOP, "Cancel public start").clicked(), Action::CancelPublic);
+            } else {
+                let go = big_button(ui, icons::PUBLIC, "Go public", ACCENT_BUTTON, idle && self.discovered);
+                push(go.on_hover(GO_PUBLIC_HINT).clicked(), Action::HostPublic);
+            }
         }
         let play = big_button(ui, icons::GAME, "Play", FIELD, idle);
-        push(
-            play.on_hover_text("Starts the game on this PC, ready to join your server").clicked(),
-            Action::Play,
-        );
+        push(play.on_hover("Starts the game on this PC, ready to join your server").clicked(), Action::Play);
         let copy = big_button(ui, icons::COPY, "Copy invite", FIELD, true);
-        push(copy.on_hover_text("The command friends paste into the game").clicked(), Action::CopyInvite);
+        push(copy.on_hover("The command friends paste into the game").clicked(), Action::CopyInvite);
         let star = egui::Button::new(with_icon(icons::STAR, "", 15.5, GOLD)).fill(FIELD);
         let star = ui.add(star.min_size(egui::vec2(38.0, 38.0)));
         let hint = "Add this server to the Favorites list in the game on this PC";
-        push(named(star, hint).on_hover_text(hint).clicked(), Action::Favorite);
+        push(named(star, hint).on_hover(hint).clicked(), Action::Favorite);
     }
 
     /// What ended the map, if that is why there is none.
@@ -396,7 +492,7 @@ impl App {
             if !parts.is_empty() {
                 let without = button_if(ui, idle, icons::RESTART, label);
                 let mistake = culprit.how == How::Mistake;
-                let without = if mistake { without } else { without.on_hover_text(hint) };
+                let without = if mistake { without } else { without.on_hover(&hint) };
                 if without.clicked() {
                     let why = culprit.error.describe();
                     actions.push(Action::RestartWithout(parts, why, culprit.cause()));
@@ -413,6 +509,18 @@ impl App {
                 actions.push(Action::Restart);
             }
         });
+    }
+
+    /// Windows asks at the first start, and its question is easily waved away.
+    /// Go public takes care of the firewall by itself.
+    fn firewall_notice(&self, ui: &mut egui::Ui) {
+        let starting = self.status.as_ref().is_some_and(|s| s.state == State::Starting);
+        let at_home = self.open_to_internet().is_none() && self.busy.as_deref() != Some("Go public");
+        if starting && at_home && !self.settings.guide_done {
+            let text = "If Windows asks whether boiii.exe may use the network, choose Allow. Otherwise \
+                        nobody else can join.";
+            notice(ui, icons::SHIELD, text, WARN, |_| {});
+        }
     }
 
     /// How long the server has been without a map, as far as this window saw it.
@@ -434,7 +542,7 @@ impl App {
         notice(ui, icon, &text, color, |ui| {
             let idle = self.busy.is_none();
             let hint = "Stops the server and looks for damaged and missing files.";
-            if button_if(ui, idle, icons::REPAIR, "Repair files").on_hover_text(hint).clicked() {
+            if button_if(ui, idle, icons::REPAIR, "Repair files").on_hover(hint).clicked() {
                 actions.push(Action::Repair);
             }
             if button_if(ui, idle, icons::RESTART, again).clicked() {
@@ -460,7 +568,7 @@ impl App {
              window says so."
         );
         notice(ui, icons::WARNING, &text, WARN, |ui| {
-            if button_if(ui, self.busy.is_none(), icons::RESTART, label).on_hover_text(hint).clicked() {
+            if button_if(ui, self.busy.is_none(), icons::RESTART, label).on_hover(&hint).clicked() {
                 actions.push(Action::UseAgain);
             }
         });
@@ -474,7 +582,7 @@ impl App {
                     friends the new one.";
         notice(ui, icons::MAIL, text, WARN, |ui| {
             let hint = format!("Before: {old}. Now: {}.", open.address);
-            if button(ui, icons::COPY, "Copy new invite").on_hover_text(hint).clicked() {
+            if button(ui, icons::COPY, "Copy new invite").on_hover(&hint).clicked() {
                 actions.push(Action::CopyInvite);
             }
         });
@@ -507,7 +615,7 @@ impl App {
             }
             let hint = "Steam updates it while it runs. If nothing is listed there, open the map's page \
                         in the Workshop, unsubscribe and subscribe again.";
-            if button(ui, icons::DOWNLOAD, "Steam's downloads").on_hover_text(hint).clicked() {
+            if button(ui, icons::DOWNLOAD, "Steam's downloads").on_hover(hint).clicked() {
                 actions.push(Action::OpenUrl("steam://open/downloads".into()));
             }
         });
@@ -519,6 +627,7 @@ impl App {
         if let Some(culprit) = self.culprit() {
             return self.culprit_notice(ui, culprit, actions);
         }
+        self.firewall_notice(ui);
         self.trouble_notice(ui, actions);
         if !self.left_out.is_empty() {
             self.left_out_notice(ui, actions);

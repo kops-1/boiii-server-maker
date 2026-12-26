@@ -17,11 +17,11 @@ use bsm_core::public::{self, Opening};
 use bsm_core::script_errors::ScriptError;
 use bsm_core::server::{self, CheckState, Env, Mended, Seen, State, Status};
 use bsm_core::server_log::{self, Line, Tone};
-use bsm_core::settings::Settings;
+use bsm_core::settings::{self, OnDisk, Settings};
 use bsm_core::steam::ServerTool;
 use bsm_core::{
-    antivirus, boiii, crash, live, net, paths, proc, saves, scores, script_mods, sent_invite, update, Error,
-    APP_TITLE,
+    antivirus, boiii, crash, fsutil, live, net, paths, proc, saves, scores, script_mods, sent_invite, update,
+    Error, APP_TITLE,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -45,9 +45,14 @@ pub enum Message {
     /// The status poller's latest view of the server.
     Status(Status),
     /// The server was opened to the internet, or closed again.
+    /// The server is down, and is started again as soon as that works.
+    Retrying(bool),
     Public(Option<Opening>),
+    Listing(u64, bsm_core::netcheck::Listing),
+    /// Whether the friend code works, and this PC's address at home and outside.
+    Line(bool, Option<std::net::Ipv4Addr>, Option<std::net::Ipv4Addr>),
     /// Who is in the game, or why that cannot be told.
-    Players(Players),
+    Players(Instant, Players),
     /// Memory and age of the server process.
     Vitals(Option<Vitals>),
     /// What the running server was started with.
@@ -76,7 +81,13 @@ pub enum Message {
     /// A notice with a title, shown as a dialog.
     Info(String, String),
     /// A question; the worker waits for the answer on `reply`.
-    AskYesNo { title: String, text: String, yes: &'static str, no: &'static str, reply: Sender<bool> },
+    AskYesNo {
+        title: String,
+        text: String,
+        yes: &'static str,
+        no: &'static str,
+        reply: Sender<bool>,
+    },
     /// Put this text on the clipboard.
     Clipboard(String),
     /// Results of the network check.
@@ -91,8 +102,10 @@ pub enum Message {
     Live(Option<live::LiveStatus>),
     /// A live command finished: the log line (English) and the toast text.
     LiveDone(String, String),
-    /// The server moved to this port, and it is saved already.
-    Port(u16),
+    /// What is in the settings file, and when that was looked up.
+    OnDisk(Instant, OnDisk),
+    /// The settings file is there and cannot be read now.
+    Unreadable(String),
     /// Switch to this tab.
     GoTo(Tab),
     /// The running job is over.
@@ -125,6 +138,9 @@ pub fn scan_pc(settings: Settings) -> Discovery {
     }
 }
 
+/// The job that changes nothing.
+const LOOK: &str = "Checking this PC";
+
 /// The Log tab keeps at most this many lines.
 const MAX_LOG_LINES: usize = 3000;
 
@@ -138,13 +154,175 @@ fn shorten<T>(log: &mut Vec<T>) {
     }
 }
 
+/// Remember only the current session. The first roster establishes who was
+/// already present. A missed poll cannot bridge two separate connections.
+#[derive(Default)]
+struct JoinWatch {
+    existing: Option<Vec<String>>,
+    pending: Vec<(String, Instant)>,
+    observed: bool,
+}
+
+impl JoinWatch {
+    fn sample(&mut self, now: Instant, players: Option<&[crate::Player]>) -> bool {
+        if self.observed {
+            return false;
+        }
+        let Some(players) = players else {
+            self.pending.clear();
+            return false;
+        };
+        let Some(existing) = &mut self.existing else {
+            self.existing = Some(players.iter().map(|p| p.id.clone()).collect());
+            return false;
+        };
+        existing.retain(|id| players.iter().any(|p| p.id == *id));
+        let previous = std::mem::take(&mut self.pending);
+        for player in players {
+            if !player.different_public_ip
+                || !player.connected_public_peer()
+                || existing.contains(&player.id)
+                || player.id == "0"
+            {
+                continue;
+            }
+            let start = previous.iter().find(|(id, _)| id == &player.id).map(|(_, at)| *at);
+            if let Some(at) = start {
+                let elapsed = now.saturating_duration_since(at);
+                if (Duration::from_secs(4)..=Duration::from_secs(15)).contains(&elapsed) {
+                    self.observed = true;
+                    self.pending.clear();
+                    self.existing = None;
+                    return true;
+                }
+                if elapsed < Duration::from_secs(4) {
+                    self.pending.push((player.id.clone(), at));
+                    continue;
+                }
+            }
+            self.pending.push((player.id.clone(), now));
+        }
+        false
+    }
+}
+
+/// One check at a time for a particular server process and advertised address.
+/// Ignore a late reply after Stop, a move, or switching off the list.
+#[derive(Default)]
+pub(crate) struct ListingCheck {
+    key: Option<(Option<u32>, u16, Option<std::net::SocketAddrV4>)>,
+    generation: u64,
+    next: Option<Instant>,
+    pub state: Option<bsm_core::netcheck::Listing>,
+    /// This PC's address at home, and the one the internet sees.
+    network: (Option<std::net::Ipv4Addr>, Option<std::net::Ipv4Addr>),
+    joins: JoinWatch,
+    pub listed_after_join: bool,
+}
+
+impl ListingCheck {
+    pub fn saw_join(&self) -> bool {
+        self.joins.observed
+    }
+
+    fn sample(&mut self, now: Instant, players: Option<&[crate::Player]>) -> bool {
+        if self.key.is_none() || !self.joins.sample(now, players) {
+            return false;
+        }
+        // Require a fresh list response after the second player sample.
+        // Any request that started before this observation is stale.
+        self.generation += 1;
+        self.next = Some(Instant::now());
+        true
+    }
+
+    /// Whatever was found out before a change of the network is not true any
+    /// more. `outside` is None while nobody knows it, which is no change yet.
+    fn network_is(&mut self, home: Option<std::net::Ipv4Addr>, outside: Option<std::net::Ipv4Addr>) {
+        let before = self.network;
+        self.network = (home, outside.or(before.1));
+        if home != before.0 || (before.1.is_some() && self.network.1 != before.1) {
+            // The next look starts afresh.
+            self.key = None;
+            self.state = None;
+        }
+    }
+
+    fn poll(&mut self, status: &Status, open: Option<&Opening>, settings: &Settings, tx: &Sender<Message>) {
+        let key = open
+            .filter(|o| {
+                status.state == State::Running
+                    && o.port == status.port
+                    && settings.listed
+                    && settings.tunnel_address().is_none()
+                    && !bsm_core::router::is_trial()
+            })
+            .and_then(|o| if o.discover { Some(None) } else { o.address.parse().ok().map(Some) })
+            .map(|addr| (status.pid, status.port, addr));
+        if self.key != key {
+            self.key = key;
+            self.generation += 1;
+            self.state = None;
+            self.joins = JoinWatch::default();
+            self.listed_after_join = false;
+            self.next = Some(Instant::now() + Duration::from_secs(6));
+        }
+        let Some((_, _, endpoint)) = key else { return };
+        if !self.next.is_some_and(|when| Instant::now() >= when) {
+            return;
+        }
+        self.next = None;
+        let generation = self.generation;
+        let info = status.info.clone();
+        let protocol = info.get("protocol").and_then(|s| s.parse().ok()).unwrap_or(8);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let state = match endpoint {
+                Some(endpoint) => bsm_core::netcheck::listing(endpoint, protocol),
+                None => bsm_core::netcheck::mobile_listing(&paths::data_dir(), &info),
+            };
+            let _ = tx.send(Message::Listing(generation, state));
+        });
+    }
+
+    fn accept(&mut self, generation: u64, state: bsm_core::netcheck::Listing) {
+        if generation == self.generation {
+            self.state = Some(state);
+            self.listed_after_join = self.saw_join() && state == bsm_core::netcheck::Listing::Listed;
+            let seconds = if state == bsm_core::netcheck::Listing::Listed { 120 } else { 45 };
+            self.next = Some(Instant::now() + Duration::from_secs(seconds));
+        }
+    }
+}
+
+// A map change or missed query can temporarily put a running process back in Starting.
+fn became_ready(
+    seen: &mut Option<u32>,
+    previous: Option<State>,
+    state: State,
+    managed_pid: Option<u32>,
+) -> bool {
+    if state == State::Stopped {
+        *seen = None;
+    }
+    if state != State::Running || managed_pid.is_none() || *seen == managed_pid {
+        return false;
+    }
+    *seen = managed_pid;
+    previous.is_some()
+}
+
 impl App {
-    /// The server was moved to another port, by something else than the box on
-    /// the Host page.
-    fn follow_port(&mut self, port: u16) {
-        if port != self.saved.port {
-            self.settings.port = port;
-            self.saved.port = port;
+    // Start the toast timer on return to BSM. Recheck status in case the host
+    // stopped or restarted the game while the window was in the background.
+    pub(crate) fn show_status_alert(&mut self) {
+        self.pending_status_alert = false;
+        let Some(status) = &self.status else { return };
+        let name = status.info.get("hostname").unwrap_or(&self.settings.server_name);
+        if status.stopped_by.is_some() {
+            self.toast(tlf("{} needs attention", &[name]));
+        } else if status.state == State::Running && status.managed && status.pid == self.ready_pid {
+            self.toast(tlf("{} is running locally", &[name]));
         }
     }
 
@@ -156,11 +334,11 @@ impl App {
         let mut round = 0u32;
         let mut warned_port: Option<u16> = None;
         let mut last_open: Option<Opening> = None;
+        let mut last_line = None;
         let mut last_old_invite = None;
         let mut last_addresses = self.addresses.clone();
         let mut care = Caretaker::default();
         let mut take_over = TakeOver::default();
-        let mut last_players: Option<Players> = None;
         let mut game_log = scores::Follower::default();
         let mut last_vitals: Option<Vitals> = None;
         let mut last_start: Option<Settings> = None;
@@ -168,10 +346,26 @@ impl App {
         let mut last_errors = 0;
         let mut last_newer = Vec::new();
         let mut last_mended = None;
+        let mut last_retrying = false;
         let players_visible = self.players_visible.clone();
+        let mut settings = settings::Follower::default();
         let mut look = move || {
             let data = paths::data_dir();
-            let env = Env::new(Settings::load(&data), data, Vec::new());
+            let (at, disk) = (Instant::now(), OnDisk::read(&data));
+            // `bsm`, or a restart that found the port taken, may have changed something.
+            let news = match &disk {
+                Ok(disk) => Message::OnDisk(at, disk.clone()),
+                Err(e) => Message::Unreadable(e.to_string()),
+            };
+            if tx.send(news).is_err() {
+                return false; // the window is gone
+            }
+            for damage in fsutil::damage_news() {
+                let _ = tx.send(Message::Log(damage));
+            }
+            ctx.request_repaint();
+            let Ok(now) = settings.take(disk, &data) else { return true };
+            let env = Env::new(now, data, Vec::new());
             let status = server::status(&env);
             let running_port = (status.state != State::Stopped).then_some(status.port);
             if tx.send(Message::Status(status.clone())).is_err() {
@@ -181,6 +375,12 @@ impl App {
             if addresses != last_addresses {
                 let _ = tx.send(Message::Addresses(addresses.clone()));
                 last_addresses = addresses;
+            }
+            let home = net::default_local_ip();
+            let line = (bsm_core::direct::is_known(&env.data_dir), home, public::seen_from_outside(&env));
+            if last_line != Some(line) {
+                let _ = tx.send(Message::Line(line.0, line.1, line.2));
+                last_line = Some(line);
             }
             let open = public::current(&env);
             if open != last_open {
@@ -196,17 +396,20 @@ impl App {
                 let _ = tx.send(Message::Log(line.to_string()));
             };
             take_over.look(&mut care, &env.data_dir, &log);
-            let players =
-                care.look(&env, &status, open.as_ref(), players_visible.load(Ordering::Relaxed), &log);
-            if let Some(players) = players.filter(|p| last_players.as_ref() != Some(p)) {
-                let _ = tx.send(Message::Players(players.clone()));
-                last_players = Some(players);
+            let players = care.look(
+                &env,
+                &status,
+                open.as_ref(),
+                players_visible.load(Ordering::Relaxed) || public::is_announced(&env),
+                &log,
+            );
+            if care.is_retrying() != last_retrying {
+                last_retrying = care.is_retrying();
+                let _ = tx.send(Message::Retrying(last_retrying));
             }
-
-            // A restart moves the server when another program has taken its port.
-            let port = Settings::load(&env.data_dir).port;
-            if port != env.settings.port {
-                let _ = tx.send(Message::Port(port));
+            // Identical consecutive status replies are independent evidence.
+            if let Some(players) = players {
+                let _ = tx.send(Message::Players(Instant::now(), players));
             }
 
             let vitals = status.pid.filter(|_| status.managed).and_then(proc::info).and_then(|process| {
@@ -251,12 +454,13 @@ impl App {
                 if let (Some(port), Some(fwd)) = (running_port, bsm_core::vpn::proton_forwarded()) {
                     if port != fwd.internal && warned_port != Some(fwd.internal) {
                         warned_port = Some(fwd.internal);
-                        let text = tlf(
-                            "Proton VPN now forwards port {}, but the server runs on port {}. Friends cannot reach it until you press Restart: the server then uses the new port. Send friends the new invite afterwards.",
-                            &[&fwd.internal.to_string(), &port.to_string()],
+                        // The log is in English; the dialog looks the text up.
+                        let text = format!(
+                            "Proton VPN now forwards port {}, but the server runs on port {port}. Friends cannot reach it until you press Restart: the server then uses the new port. Send friends the new invite afterwards.",
+                            fwd.internal
                         );
                         let _ = tx.send(Message::Log(text.clone()));
-                        let _ = tx.send(Message::Info(tl("Proton VPN port changed"), text));
+                        let _ = tx.send(Message::Info("Proton VPN port changed".into(), text));
                     }
                 }
             }
@@ -275,7 +479,7 @@ impl App {
             // Finished games the server wrote to its log go onto the scoreboard,
             // if it is switched on.
             if env.settings.scoreboard && game_log.import(&env.server_dir, &env.data_dir).unwrap_or(0) > 0 {
-                let _ = tx.send(Message::Scores(scores::best(scores::load(&env.data_dir))));
+                let _ = tx.send(Message::Scores(scores::load(&env.data_dir)));
             }
 
             ctx.request_repaint();
@@ -294,7 +498,8 @@ impl App {
         std::thread::spawn(move || loop {
             let data = paths::data_dir();
             let found = crash::contained(|| {
-                let wanted = Settings::load(&data).look_for_updates && update::is_due(&data);
+                let settings = Settings::read(&data);
+                let wanted = settings.is_ok_and(|(s, _)| s.look_for_updates) && update::is_due(&data);
                 wanted.then(|| update::look(&data).ok()).flatten()
             });
             // Without an answer (no internet, perhaps) it is asked again later.
@@ -365,20 +570,23 @@ impl App {
     where
         F: FnOnce(&Env, &dyn Fn(&str), &Sender<Message>) -> JobResult + Send + 'static,
     {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.unread.is_some() {
             return;
         }
-        let mut settings = self.settings.clone();
-        settings.sanitize();
-        if let Err(e) = server::validate_settings(&settings) {
+        if let Err(e) = server::validate_settings(&self.settings.sanitized()) {
             self.dialog = Some(Dialog::notice("Check the settings", e.to_string()));
             return;
         }
-        if let Err(e) = settings.save(&paths::data_dir()) {
-            self.dialog = Some(Dialog::notice(APP_TITLE, e.to_string()));
-            return;
+        // A mere look leaves a damaged file alone until the user has read of it.
+        if title != LOOK || self.saver.has_work(&self.settings, &self.saved) {
+            if let Err(e) = self.save_now() {
+                self.dialog = Some(Dialog::notice(APP_TITLE, e.to_string()));
+                if title != LOOK {
+                    return;
+                }
+            }
         }
-        self.saved = settings.clone();
+        let settings = self.settings.sanitized();
         self.busy = Some(title.to_string());
         self.log.push(format!("--- {title} ---"));
         let tx = self.tx.clone();
@@ -404,6 +612,11 @@ impl App {
             if let Ok(found) = crash::contained(|| scan_pc(settings)) {
                 let _ = tx.send(Message::Discovered(found));
             }
+            // The job may have changed some: a start uses up "continue from save".
+            let at = Instant::now();
+            if let Ok(disk) = OnDisk::read(&paths::data_dir()) {
+                let _ = tx.send(Message::OnDisk(at, disk));
+            }
             let _ = tx.send(Message::Done);
             ctx.request_repaint();
         });
@@ -411,7 +624,7 @@ impl App {
 
     /// Looks at the PC again (the checklist, maps and mods).
     pub(crate) fn refresh(&mut self, ctx: &egui::Context) {
-        self.run_job(ctx, "Checking this PC", |_, _, _| Ok(()));
+        self.run_job(ctx, LOOK, |_, _, _| Ok(()));
     }
 
     /// Applies everything the worker threads sent since the last frame.
@@ -434,8 +647,8 @@ impl App {
                     self.server_log.extend(text.lines().map(|l| Line { text: l.to_string(), tone }));
                 }
                 Message::Discovered(discovery) => {
-                    // First look: send a PC that is not set up yet to the Setup page.
-                    if !self.discovered && !discovery.ready {
+                    // Only a missing game needs manual folder selection.
+                    if !self.discovered && discovery.game_dir.is_none() {
                         self.tab = Tab::Setup;
                     }
                     self.discovered = true;
@@ -446,6 +659,12 @@ impl App {
                     self.seen = Seen::next(self.seen, &status, Instant::now());
                     let known = self.status.as_ref().and_then(|s| s.stopped_by.as_ref());
                     let ended = status.stopped_by.is_some() && status.stopped_by.as_ref() != known;
+                    let pid = status.pid.filter(|_| status.managed);
+                    let ready = became_ready(&mut self.ready_pid, self.last_state, status.state, pid);
+                    if ready || (ended && self.last_state.is_some()) {
+                        self.pending_status_alert = true;
+                        call_for_attention(self.window);
+                    }
                     if self.last_state != Some(status.state) || ended {
                         if self.last_state.is_some() || ended {
                             self.log.push(status.summary());
@@ -456,9 +675,21 @@ impl App {
                         }
                         self.last_state = Some(status.state);
                     }
+                    self.listing.poll(&status, self.public.as_ref(), &self.settings, &self.tx);
                     self.status = Some(status);
                 }
-                Message::Public(open) => self.public = open,
+                Message::Retrying(on) => self.retrying = on,
+                Message::Public(open) => {
+                    self.public = open;
+                    if let Some(status) = &self.status {
+                        self.listing.poll(status, self.public.as_ref(), &self.settings, &self.tx);
+                    }
+                }
+                Message::Line(code_works, home, outside) => {
+                    self.code_works = code_works;
+                    self.listing.network_is(home, outside);
+                }
+                Message::Listing(generation, state) => self.listing.accept(generation, state),
                 Message::OldInvite(address) => self.old_invite = address,
                 Message::Vitals(vitals) => self.vitals = vitals,
                 Message::StartedWith(settings) => self.started_with = settings.map(|s| *s),
@@ -478,8 +709,15 @@ impl App {
                     self.script_errors = errors;
                 }
                 Message::Addresses(addresses) => self.addresses = addresses,
-                Message::Players(Ok(players)) => (self.players, self.players_error) = (players, None),
-                Message::Players(Err(why)) => (self.players, self.players_error) = (Vec::new(), Some(why)),
+                Message::Players(at, result) => {
+                    if self.listing.sample(at, result.as_deref().ok()) {
+                        self.log.push("A new player stayed connected from a different public IP. Rechecking BOIII's Internet list.".into());
+                    }
+                    match result {
+                        Ok(players) => (self.players, self.players_error) = (players, None),
+                        Err(why) => (self.players, self.players_error) = (Vec::new(), Some(why)),
+                    }
+                }
                 Message::Error(e) => {
                     self.log.push(format!("ERROR: {e}"));
                     call_for_attention(self.window);
@@ -507,7 +745,7 @@ impl App {
                     if self.dialog.as_ref().is_some_and(|dialog| dialog.reply.is_none()) {
                         self.dialog = None;
                     }
-                    self.files_came = true;
+                    self.files_came = self.pending_public.is_none();
                     self.refresh(ctx);
                 }
                 Message::Clipboard(text) => ctx.copy_text(text),
@@ -526,25 +764,137 @@ impl App {
                     self.toast(toast);
                 }
                 Message::Scores(games) => {
-                    self.scores = games;
+                    self.recap = scores::recap(&games);
+                    self.scores = scores::best(games);
                     self.toast(tl("A finished game was added to the scoreboard"));
                 }
-                Message::Port(port) => self.follow_port(port),
+                Message::OnDisk(_, disk) if self.unread.is_some() => {
+                    self.begin_with(&disk);
+                    self.refresh(ctx);
+                }
+                Message::OnDisk(at, disk) => {
+                    self.saver.found(at, &disk, &mut self.settings, &mut self.saved);
+                }
+                Message::Unreadable(why) => {
+                    if self.unread.is_some() {
+                        self.unread = Some(why);
+                    }
+                }
                 Message::GoTo(tab) => self.tab = tab,
                 Message::Close => {
                     self.close_anyway = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 Message::Done => {
-                    // The server start uses up "continue from save"; take that from the file.
-                    let disk = Settings::load(&paths::data_dir());
-                    self.settings.continue_save = disk.continue_save.clone();
-                    self.saved.continue_save = disk.continue_save;
-                    self.follow_port(disk.port);
                     self.busy = None;
                     self.net_check_running = false;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+    use bsm_core::netcheck::Listing;
+
+    #[test]
+    fn ready_alert_once_per_start() {
+        use State::*;
+        let mut seen = None;
+        assert!(!became_ready(&mut seen, None, Running, Some(1)));
+        assert!(!became_ready(&mut seen, Some(Running), Starting, Some(1)));
+        assert!(!became_ready(&mut seen, Some(Starting), Running, Some(1)));
+        assert!(!became_ready(&mut seen, Some(Starting), Running, None));
+        assert!(became_ready(&mut seen, Some(Running), Running, Some(2)));
+        assert!(!became_ready(&mut seen, Some(Running), Running, Some(2)));
+        assert!(!became_ready(&mut seen, Some(Running), Stopped, None));
+        assert!(became_ready(&mut seen, Some(Starting), Running, Some(2)));
+    }
+
+    fn peer(id: &str) -> crate::Player {
+        crate::Player {
+            slot: 0,
+            id: id.into(),
+            name: "Player".into(),
+            ping: Some(45),
+            public_peer: true,
+            different_public_ip: true,
+        }
+    }
+
+    #[test]
+    fn join_needs_a_new_peer_and_a_fresh_list_reply() {
+        let mut check = ListingCheck { key: Some((Some(42), 27017, None)), ..Default::default() };
+        let at = Instant::now();
+        let later = |s| at + Duration::from_secs(s);
+        check.accept(0, Listing::Listed);
+        assert!(!check.sample(at, Some(&[peer("a")])));
+        assert!(!check.sample(later(5), Some(&[peer("a")])));
+        assert!(!check.sample(later(10), Some(&[peer("a"), peer("b")])));
+        assert!(!check.sample(later(11), Some(&[peer("b")])));
+        assert!(check.sample(later(15), Some(&[peer("b")])));
+        assert!(check.saw_join());
+        check.accept(0, Listing::Listed);
+        assert!(!check.listed_after_join);
+        check.accept(1, Listing::Listed);
+        assert!(check.listed_after_join);
+        assert!(!check.sample(later(20), Some(&[])));
+        check.accept(1, Listing::Missing);
+        assert!(!check.listed_after_join);
+        assert!(check.saw_join());
+    }
+
+    #[test]
+    fn incomplete_interrupted_or_local_sessions_do_not_count() {
+        let mut watch = JoinWatch::default();
+        let at = Instant::now();
+        let mut tick = |s, ps: Option<&[crate::Player]>| watch.sample(at + Duration::from_secs(s), ps);
+        assert!(!tick(0, Some(&[])));
+        for player in [
+            peer("bot1"),
+            crate::Player { different_public_ip: false, ..peer("a") },
+            crate::Player { ping: None, ..peer("b") },
+        ] {
+            assert!(!tick(1, Some(std::slice::from_ref(&player))));
+            assert!(!tick(6, Some(&[player])));
+        }
+        assert!(!tick(10, Some(&[peer("c")])));
+        assert!(!tick(15, None));
+        assert!(!tick(20, Some(&[peer("c")])));
+        assert!(!tick(25, Some(&[])));
+        assert!(!tick(30, Some(&[peer("c")])));
+        assert!(!tick(50, Some(&[peer("c")])));
+        assert!(!tick(55, Some(&[peer("d")])));
+        assert!(tick(60, Some(&[peer("d")])));
+    }
+
+    #[test]
+    fn another_network_makes_the_old_answer_void() {
+        let ip = |last| Some(std::net::Ipv4Addr::new(51, 39, 1, last));
+        let key = Some((Some(42), 27017, None));
+        let mut check = ListingCheck::default();
+        check.network_is(ip(1), None);
+        check.key = key;
+        check.network_is(ip(1), ip(2)); // it is known now
+        check.network_is(ip(1), None); // and for a moment not
+        check.network_is(ip(1), ip(2));
+        assert_eq!(check.key, key);
+        check.network_is(ip(1), ip(3));
+        assert_eq!(check.key, None, "the provider gave another address");
+        check.key = key;
+        check.network_is(None, ip(3));
+        assert_eq!(check.key, None, "offline");
+    }
+
+    #[test]
+    fn ignore_master_replies_after_the_server_changes() {
+        let mut check = ListingCheck { generation: 2, ..Default::default() };
+        check.accept(1, Listing::Listed);
+        assert_eq!(check.state, None);
+        check.accept(2, Listing::Missing);
+        assert_eq!(check.state, Some(Listing::Missing));
+        assert!(check.next.is_some());
     }
 }

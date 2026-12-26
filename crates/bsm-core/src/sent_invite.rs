@@ -39,7 +39,8 @@ mod tests {
     fn an_invite_is_outdated_until_the_new_one_is_copied() {
         let tmp = tempfile::tempdir().unwrap();
         let mut env = Env::new(Settings::default(), tmp.path().to_path_buf(), Vec::new());
-        let at = |address: &str| Opening { address: address.into(), port: 27017, mapping: None };
+        let at =
+            |address: &str| Opening { discover: false, address: address.into(), port: 27017, mapping: None };
         let (monday, tuesday) = (at("51.235.8.110:27017"), at("51.235.9.4:27017"));
         assert_eq!(outdated(&env, Some(&monday)), None, "nobody has an invite yet");
         note(&env.data_dir, &monday.address);

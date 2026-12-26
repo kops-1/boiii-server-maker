@@ -24,6 +24,11 @@ impl Env {
         Env::new(settings, crate::paths::data_dir(), steam::libraries())
     }
 
+    /// Looks at the PC again, for the same settings and the same data folder.
+    pub fn rediscover(&self) -> Env {
+        Env::new(self.settings.clone(), self.data_dir.clone(), steam::libraries())
+    }
+
     pub fn new(settings: Settings, data_dir: PathBuf, libraries: Vec<PathBuf>) -> Env {
         let game_dir = settings
             .game_dir

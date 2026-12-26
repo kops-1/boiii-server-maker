@@ -35,24 +35,14 @@ impl App {
         muted(ui, &tlf("Shown at the top {} of each player's screen.", &[&tl(side)]));
         ui.columns(2, |columns| {
             let [left, right] = columns else { return };
-            switch_row(
-                left,
-                &mut s.hud_zombies,
-                &t("Zombies left"),
-                &tl("Zombies still to kill this round."),
-            );
-            switch_row(left, &mut s.hud_health, &t("Health"), &tl("Each player's own health."));
-            switch_row(
-                right,
-                &mut s.hud_timers,
-                &t("Timers"),
-                &tl("Time of this round and of the whole game."),
-            );
+            switch_row(left, &mut s.hud_zombies, "Zombies left", "Zombies still to kill this round.");
+            switch_row(left, &mut s.hud_health, "Health", "Each player's own health.");
+            switch_row(right, &mut s.hud_timers, "Timers", "Time of this round and of the whole game.");
             switch_row(
                 right,
                 &mut s.hud_round,
-                &t("Round banner"),
-                &tl("\"ROUND 12\" in the middle when a round starts."),
+                "Round banner",
+                "\"ROUND 12\" in the middle when a round starts.",
             );
         });
     }
@@ -62,41 +52,21 @@ impl App {
         muted(ui, &tl("Short lines in everyone's feed at the top left."));
         ui.columns(2, |columns| {
             let [left, right] = columns else { return };
-            switch_row(
-                left,
-                &mut s.feed_joins,
-                &t("Joins and leaves"),
-                &tl("\"Alex joined\", \"Alex left\"."),
-            );
-            switch_row(
-                left,
-                &mut s.feed_downs,
-                &t("Downs and revives"),
-                &tl("Down, revived by whom, bled out."),
-            );
-            switch_row(
-                right,
-                &mut s.feed_powerups,
-                &t("Power-ups"),
-                &tl("\"Power-up: Max Ammo\" when one drops."),
-            );
+            switch_row(left, &mut s.feed_joins, "Joins and leaves", "\"Alex joined\", \"Alex left\".");
+            switch_row(left, &mut s.feed_downs, "Downs and revives", "Down, revived by whom, bled out.");
+            switch_row(right, &mut s.feed_powerups, "Power-ups", "\"Power-up: Max Ammo\" when one drops.");
         });
     }
 
     fn announcements_card(&mut self, ui: &mut egui::Ui) {
         let s = &mut self.settings;
-        switch_row(
-            ui,
-            &mut s.welcome_on,
-            &t("Welcome message"),
-            &tl("Shown to each player when they first spawn."),
-        );
+        switch_row(ui, &mut s.welcome_on, "Welcome message", "Shown to each player when they first spawn.");
         if s.welcome_on {
             let welcome = egui::TextEdit::singleline(&mut s.welcome_text)
                 .desired_width(f32::INFINITY)
                 .char_limit(MESSAGE_MAX)
                 .hint_text(example("Welcome! Type !save 1 to save the game."));
-            named(ui.add(welcome), "Welcome message");
+            field(ui, true, welcome, "Welcome message");
             if !s.welcome_text.trim().is_empty() {
                 text_problem(ui, server::message_text(&s.welcome_text, "The welcome message").err());
             }
@@ -106,8 +76,9 @@ impl App {
         switch_row(
             ui,
             &mut s.messages_on,
-            &t("Rotating messages"),
-            &tl("Shown to everyone in the middle of the screen, one after another."),
+            "Rotating messages in the middle of the screen",
+            "Shown to all players, one after another. The Automation page has the same for the game's chat, \
+             which needs no restart.",
         );
         if s.messages_on {
             field_label(
@@ -118,23 +89,19 @@ impl App {
                 ),
             );
             let mut text = s.messages.join("\n");
-            let edit = egui::TextEdit::multiline(&mut text)
-                .desired_width(f32::INFINITY)
-                .desired_rows(3)
-                .hint_text(format!(
-                    "{}\n{}",
-                    t("Join our Discord: example.gg/zombies"),
-                    t("No camping in the corners, please")
-                ));
-            if named(ui.add(edit), "Rotating messages, one in each line").changed() {
+            let edit =
+                egui::TextEdit::multiline(&mut text).desired_width(f32::INFINITY).desired_rows(3).hint_text(
+                    example("Join our Discord: example.gg/zombies\nNo camping in the corners, please"),
+                );
+            if field(ui, true, edit, "Rotating messages, one in each line").changed() {
                 s.messages = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
             }
             text_problem(ui, server::messages_value(&s.messages).err());
             ui.horizontal(|ui| {
-                ui.label(t("Every"));
+                label(ui, "Every");
                 let minutes = egui::DragValue::new(&mut s.messages_minutes).range(1..=MAX_MESSAGE_MINUTES);
                 named(ui.add(minutes), "Minutes between two messages");
-                ui.label(t("minutes"));
+                label(ui, "minutes");
             });
         }
         muted(
@@ -148,8 +115,8 @@ impl App {
         ui.horizontal(|ui| {
             switch(ui, &mut s.autosave, "Autosave");
             ui.label(RichText::new(t("Autosave every")).size(15.0));
-            let every = egui::DragValue::new(&mut s.autosave_every).range(1..=MAX_AUTOSAVE_EVERY);
-            named(ui.add_enabled(s.autosave, every), "Rounds between two autosaves");
+            let range = 1..=MAX_AUTOSAVE_EVERY;
+            number(ui, s.autosave, &mut s.autosave_every, range, "Rounds between two autosaves");
             ui.label(RichText::new(t(if s.autosave_every == 1 { "round" } else { "rounds" })).size(15.0));
         });
         muted(ui, &tl("Saves to the slot \"auto\" when a round starts."));
@@ -157,38 +124,41 @@ impl App {
         switch_row(
             ui,
             &mut s.save_announce,
-            &t("Announce saves"),
-            &tl("Everyone sees when the game is saved. Loading a save is always announced."),
+            "Announce saves",
+            "Everyone sees when the game is saved. Loading a save is always announced.",
         );
-        switch_row(ui, &mut s.chat_saves, &t("!save and !load in the chat"), &tl(CHAT_HINT));
-        ui.horizontal(|ui| {
-            ui.label(t("Who may save and load from the chat"));
-            ui.radio_value(&mut s.save_menu_players_only, false, t("Everyone"));
-            ui.radio_value(&mut s.save_menu_players_only, true, t("Only the mod menu's players"));
+        switch_row(ui, &mut s.chat_saves, "!save and !load in the chat", CHAT_HINT);
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "Who may save and load from the chat");
+            for (only, text) in [(false, "Everyone"), (true, "Only the mod menu's players")] {
+                if radio(ui, s.save_menu_players_only == only, text).clicked() {
+                    s.save_menu_players_only = only;
+                }
+            }
         });
         if s.save_menu_players_only && s.menu_players.trim().is_empty() {
-            muted(ui, &tl("The mod menu list (Cheats page) is empty, so everyone may."));
+            muted(ui, &tl("The mod menu list (Mod menu page) is empty, so everyone may."));
         }
     }
 
     fn live_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        switch_row(ui, &mut self.settings.live, &t("Live actions"), &tl(LIVE_HINT));
+        switch_row(ui, &mut self.settings.live, "Live actions", LIVE_HINT);
         if !self.settings.live {
             return;
         }
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(t("Before this app stops or restarts the server, count down"));
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "Before this app stops or restarts the server, count down");
             for (secs, label) in COUNTDOWNS {
-                ui.selectable_value(&mut self.settings.stop_countdown, secs, t(label));
+                pick(ui, &mut self.settings.stop_countdown, secs, label);
             }
         });
         muted(ui, &tl("Also before it changes to the next Workshop map of a rotation."));
         switch_row(
             ui,
             &mut self.settings.save_on_stop,
-            &t("Save before stopping"),
-            &tl("Saves to the slot \"auto\" before this app stops or restarts the server."),
+            "Save before stopping",
+            "Saves to the slot \"auto\" before this app stops or restarts the server.",
         );
         ui.add_space(8.0);
 
@@ -214,11 +184,12 @@ impl App {
             let edit = egui::TextEdit::singleline(&mut self.live_text)
                 .desired_width(ui.available_width() - 160.0)
                 .char_limit(MESSAGE_MAX)
-                .hint_text(example("Message to all players"));
-            let response = named(ui.add_enabled(alive, edit), "Message to all players");
+                .hint_text(example("Message to all players, in the middle of the screen"));
+            let words = "Message to all players, in the middle of the screen";
+            let response = field(ui, alive, edit, words);
             let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let valid = server::message_text(&self.live_text, "The message").is_ok();
-            let send = button_if(ui, ready && valid, icons::SEND, "Send to all players");
+            let send = button_if(ui, ready && valid, icons::SEND, "Send");
             if (send.clicked() || (enter && ready && valid)) && !self.live_text.trim().is_empty() {
                 actions.push(Action::Live(Command::Say(self.live_text.trim().to_string())));
                 self.live_text.clear();
@@ -227,8 +198,8 @@ impl App {
         if !self.live_text.trim().is_empty() {
             text_problem(ui, server::message_text(&self.live_text, "The message").err());
         }
-        ui.horizontal(|ui| {
-            ui.label(t("Save the game now to slot"));
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "Save the game now to slot");
             for slot in ["1", "2", "3"] {
                 ui.selectable_value(&mut self.live_slot, slot.to_string(), slot);
             }
@@ -236,7 +207,7 @@ impl App {
                 actions.push(Action::Live(Command::Save(self.live_slot.clone())));
             }
             if self.live_pending {
-                ui.add(egui::Spinner::new());
+                spinner(ui, 24.0);
             }
         });
     }
@@ -245,6 +216,6 @@ impl App {
 /// A validation message under a text box, or nothing when the text is fine.
 fn text_problem(ui: &mut egui::Ui, problem: Option<bsm_core::Error>) {
     if let Some(e) = problem {
-        ui.label(RichText::new(e.to_string()).color(WARN).size(13.0));
+        paragraph(ui, &e.to_string(), 13.0, WARN);
     }
 }

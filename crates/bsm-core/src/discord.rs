@@ -99,9 +99,7 @@ fn body(notice: &Notice, now: u64) -> Value {
         if let Some(join) = &notice.join {
             // In a code block, so nothing in it is formatting.
             let join = join.replace('`', "'");
-            fields.push(
-                json!({"name": "Join (BOIII console)", "value": format!("```\n{}\n```", cut(join, 300))}),
-            );
+            fields.push(json!({"name": "How to join", "value": format!("```\n{}\n```", cut(join, 300))}));
         }
     }
     json!({
@@ -232,7 +230,7 @@ fn file(data_dir: &Path) -> PathBuf {
 fn publish(data_dir: &Path, id: &str, url: &str, notice: &Notice) -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let text = body(notice, now);
-    let saved: Saved = fsutil::load_json(&file(data_dir));
+    let saved: Saved = fsutil::load_to_change(&file(data_dir))?;
     let number = saved.message.chars().all(|c| c.is_ascii_digit());
     if saved.webhook == id && !saved.message.is_empty() && number {
         match request("PATCH", &format!("{url}/messages/{}", saved.message), Some(&text))? {

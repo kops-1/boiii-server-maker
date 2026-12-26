@@ -40,7 +40,7 @@ impl Renewal {
             self.asked = Some(Asked { when: now, port: open.port, from: here });
             // Not when it was opened a moment ago. But nobody may have looked
             // after it since yesterday, or the PC started before its network.
-            let old = open.mapping.as_ref().is_some_and(|m| !m.is_from_the_last(INTERVAL));
+            let old = open.mapping.as_ref().is_some_and(|m| !m.is_from_the_last(self.pause(open)));
             return old || port != open.port;
         };
         self.offline |= here.is_none();
@@ -101,7 +101,7 @@ mod tests {
     fn open(lease: u32) -> Opening {
         let opened_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let mapping = Mapping { external: 27017, opened_at, lease, way: Default::default() };
-        Opening { address: "51.235.8.110:27017".into(), port: 27017, mapping: Some(mapping) }
+        Opening { discover: false, address: "51.235.8.110:27017".into(), port: 27017, mapping: Some(mapping) }
     }
 
     #[test]
@@ -123,6 +123,9 @@ mod tests {
         let mut yesterday = week.clone();
         yesterday.mapping.as_mut().unwrap().opened_at -= 24 * 3600;
         assert!(Renewal::default().is_due(&yesterday, 27017, HOME, at(0)));
+        let mut expiring = open(120);
+        expiring.mapping.as_mut().unwrap().opened_at -= 75;
+        assert!(Renewal::default().is_due(&expiring, 27017, HOME, at(0)), "renew short leases on handoff");
         let by_hand = Opening { mapping: None, ..yesterday };
         assert!(!Renewal::default().is_due(&by_hand, 27017, HOME, at(0)), "there is no router to ask");
     }

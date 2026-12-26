@@ -42,13 +42,13 @@ pub const HELP: [(&str, &str); 15] = [
     ("box_stays", "the box never moves away"),
     ("no_perk_limit", "players can buy every perk"),
     ("start_round", "round a new game starts at"),
-    ("counter", "show how many zombies are left"),
+    ("counter", "show how many zombies are left. The In-game page has one too; then only that one shows"),
     ("join_at_once", "who joins a running game plays at once"),
     ("catch_up", "who joins later gets points for the rounds missed"),
     ("chat_commands", "chat commands for players (!help)"),
     ("fresh_game", "start over when everybody has left"),
     ("afk_minutes", "remove players who do nothing for that long (0 = never)"),
-    ("welcome", "text for players who join"),
+    ("welcome", "text for players who join. The In-game page has one too; if both are set, both show"),
 ];
 
 /// Longest welcome text; the game cuts longer ones off.
@@ -87,6 +87,8 @@ pub struct Rules {
     pub afk_minutes: u16,
     /// Text for players who join.
     pub welcome: String,
+    #[serde(flatten)]
+    pub unknown: crate::settings::Unknown,
 }
 
 impl Rules {
@@ -144,7 +146,8 @@ impl Rules {
     /// Changes one rule by its name.
     pub fn set(&mut self, name: &str, value: &str) -> Result<()> {
         let mut all = serde_json::to_value(&*self)?;
-        let Some(place) = all.get_mut(name) else {
+        let known = HELP.iter().any(|(rule, _)| *rule == name);
+        let Some(place) = all.get_mut(name).filter(|_| known) else {
             return Err(Error::Other(format!("There is no rule called \"{name}\". See: bsm rules")));
         };
         let value = value.trim();
@@ -196,7 +199,8 @@ impl Rules {
             ("bsm_chat", on(self.chat_commands)),
             ("bsm_fresh_game", on(self.fresh_game)),
             ("bsm_afk_minutes", self.afk_minutes.to_string()),
-            ("bsm_welcome", self.welcome.clone()),
+            // The In-game page has a welcome message of its own, `bsm_welcome`.
+            ("bsm_rules_welcome", self.welcome.clone()),
         ];
         let mut lines = String::new();
         for (dvar, value) in values {
@@ -289,7 +293,7 @@ mod tests {
     #[test]
     fn the_script_reads_every_line() {
         let lines = Rules { welcome: "Hello".into(), ..Rules::default() }.config_lines().unwrap();
-        assert!(lines.contains("set bsm_welcome \"Hello\"\n"));
+        assert!(lines.contains("set bsm_rules_welcome \"Hello\"\n"));
         let mut count = 0;
         for line in lines.lines() {
             let dvar = line.split_whitespace().nth(1).unwrap();

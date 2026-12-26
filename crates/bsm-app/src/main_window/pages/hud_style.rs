@@ -3,7 +3,7 @@
 
 use crate::i18n::{t, tl};
 use crate::theme::*;
-use crate::widgets::{example, field_label, muted, named};
+use crate::widgets::{example, field, field_label, muted, paragraph, pick, press};
 use crate::App;
 use bsm_core::hud_style::{self, Style, POSITIONS, SIZES, STYLES, TITLE_MAX};
 use bsm_core::server;
@@ -30,28 +30,28 @@ impl App {
         muted(ui, &tl(current.about));
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            field_label(ui, &t("Position"));
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "Position");
             for (name, label) in POSITIONS {
-                ui.selectable_value(&mut self.settings.hud_position, name.to_string(), t(label));
+                pick(ui, &mut self.settings.hud_position, name.to_string(), label);
             }
             ui.add_space(16.0);
-            field_label(ui, &t("Size"));
+            field_label(ui, "Size");
             for (name, label, _) in SIZES {
-                ui.selectable_value(&mut self.settings.hud_size, name.to_string(), t(label));
+                pick(ui, &mut self.settings.hud_size, name.to_string(), label);
             }
         });
-        ui.horizontal(|ui| {
-            field_label(ui, &t("Title line"));
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "Title line");
             let title = egui::TextEdit::singleline(&mut self.settings.hud_title)
                 .desired_width(260.0)
                 .char_limit(TITLE_MAX)
                 .hint_text(example("for example the server's name"));
-            named(ui.add(title), "Title line");
+            field(ui, true, title, "Title line");
             muted(ui, &tl("Above the on-screen info. Empty = none."));
         });
         if let Err(e) = server::hud_title_text(&self.settings.hud_title) {
-            ui.label(egui::RichText::new(e.to_string()).color(WARN).size(13.0));
+            paragraph(ui, &e.to_string(), 13.0, WARN);
         }
         ui.add_space(6.0);
         self.hud_preview(ui, current);
@@ -183,29 +183,27 @@ impl App {
 
 /// A selectable chip with the style's name in its accent colour and a swatch.
 fn style_chip(ui: &mut egui::Ui, style: &Style, selected: bool) -> egui::Response {
+    const DOTS: f32 = 46.0;
+    let title = ui.painter().layout_no_wrap(t(style.title), FontId::proportional(15.0), INK);
+    // One piece, so that a row that is full goes on in the next line.
+    let size = egui::vec2(10.0 + DOTS + title.size().x + 10.0, 34.0);
+    let (rect, chip) = ui.allocate_exact_size(size, press(ui.is_enabled()));
+    let chip = chip.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if selected { HIGHLIGHT } else { FIELD };
-    let stroke = if selected { Stroke::new(1.5_f32, color(style.accent, 1.0)) } else { Stroke::NONE };
-    let chip = egui::Frame::none()
-        .fill(fill)
-        .stroke(stroke)
-        .rounding(Rounding::same(8.0))
-        .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for c in [style.label, style.value, style.accent] {
-                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.5, color(c, 1.0));
-                }
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(t(style.title)).strong().color(INK));
-            });
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let stroke = match (chip.has_focus(), selected) {
+        (true, _) => Stroke::new(1.5_f32, INK),
+        (_, true) => Stroke::new(1.5_f32, color(style.accent, 1.0)),
+        _ => Stroke::NONE,
+    };
+    ui.painter().rect(rect, Rounding::same(8.0), fill, stroke);
+    for (n, c) in [style.label, style.value, style.accent].into_iter().enumerate() {
+        let dot = rect.left_center() + egui::vec2(15.0 + 14.0 * n as f32, 0.0);
+        ui.painter().circle_filled(dot, 4.5, color(c, 1.0));
+    }
+    let at = rect.left_center() + egui::vec2(10.0 + DOTS, -title.size().y / 2.0);
+    ui.painter().galley(at, title, INK);
     chip.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected, style.title)
+        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, ui.is_enabled(), selected, tl(style.title))
     });
     chip
 }

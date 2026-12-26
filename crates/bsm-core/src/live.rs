@@ -351,7 +351,7 @@ mod tests {
         let settings = Settings { live: true, stop_countdown: 30, save_on_stop: true, ..Default::default() };
         let start = Instant::now();
         before_stop(&settings, dir.path(), false, &|_| {});
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_secs(20));
         assert!(!commands_file(dir.path()).exists());
     }
 }

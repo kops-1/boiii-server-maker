@@ -8,6 +8,9 @@
 //!   reads right to left, while runs of Latin letters and digits ("BOIII
 //!   3.1.0", "27017") keep their own left-to-right order.
 //!
+//! * [`isolated`] marks a part that has a direction of its own, such as a
+//!   command with signs at its ends.
+//!
 //! This covers the text of this program's own interface, not every rule of
 //! the Unicode bidirectional algorithm.
 
@@ -182,49 +185,153 @@ fn mirror(c: char) -> char {
     }
 }
 
-/// Shapes one line and puts it into display order. Text without Arabic
-/// letters is returned as it is.
-pub fn visual(line: &str) -> String {
-    if !line.chars().any(is_rtl) {
-        return line.to_string();
+/// Around a part of a text with a direction of its own, such as a name, a path
+/// or a command (Unicode: first strong isolate, pop directional isolate).
+/// [`visual`] takes both out; egui has no picture for them.
+pub const OPEN: char = '\u{2068}';
+pub const CLOSE: char = '\u{2069}';
+
+/// `text` as a part of its own in a line of the other direction.
+pub fn isolated(text: &str) -> String {
+    format!("{OPEN}{text}{CLOSE}")
+}
+
+/// The text without the marks of [`isolated`].
+fn without_marks(text: &str) -> String {
+    text.chars().filter(|c| !matches!(*c, OPEN | CLOSE)).collect()
+}
+
+/// One place in a line: a letter, or an isolated part that is in order already.
+struct Piece {
+    text: String,
+    dir: Dir,
+    /// The letter, if it is one.
+    letter: Option<char>,
+}
+
+fn pieces(shaped: &str) -> Vec<Piece> {
+    let chars: Vec<char> = shaped.chars().collect();
+    let mut all = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match c {
+            OPEN => {
+                let (start, mut depth) = (i, 1);
+                while i < chars.len() {
+                    depth += i32::from(chars[i] == OPEN) - i32::from(chars[i] == CLOSE);
+                    if depth == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                let inside: String = chars[start..i].iter().collect();
+                i += 1;
+                all.push(Piece { text: ordered(&inside), dir: Dir::Neutral, letter: None });
+            }
+            CLOSE => {}
+            c => all.push(Piece { text: c.to_string(), dir: dir(c), letter: Some(c) }),
+        }
     }
-    let chars: Vec<char> = shape(line).chars().collect();
-    let dirs: Vec<Dir> = chars.iter().map(|&c| dir(c)).collect();
+    all
+}
+
+/// Signs that belong to the Latin word or number they touch: `!save`, `-1`,
+/// `C:\Games\`, `50%`. By themselves they would go to its other end.
+fn attach_signs(all: &mut [Piece]) {
+    let is = |piece: Option<&Piece>, set: &str| piece.and_then(|p| p.letter).is_some_and(|c| set.contains(c));
+    let left = |piece: Option<&Piece>| piece.is_some_and(|p| p.dir == Dir::Left);
+    let apart = |piece: Option<&Piece>| match piece {
+        None => true,
+        Some(p) => p.letter.is_some_and(|c| c.is_whitespace() || "\"(['".contains(c)),
+    };
+    for i in 0..all.len() {
+        let (before, after) = (i.checked_sub(1).and_then(|b| all.get(b)), all.get(i + 1));
+        let in_front = is(all.get(i), "!+-/\\.@#^$~") && left(after) && apart(before);
+        let behind = is(all.get(i), "%+/\\") && left(before) && !left(after);
+        if in_front || behind {
+            all[i].dir = Dir::Left;
+        }
+    }
+}
+
+/// Both brackets of a pair go the same way: with the Latin text in front of
+/// them if there is only such text inside, else with the line.
+fn pair_brackets(all: &mut [Piece]) {
+    let mut open: Vec<(char, usize)> = Vec::new();
+    for i in 0..all.len() {
+        match all[i].letter {
+            Some(c @ ('(' | '[' | '{')) => open.push((mirror(c), i)),
+            Some(c @ (')' | ']' | '}')) => {
+                let Some(at) = open.iter().rposition(|(closing, _)| *closing == c) else { continue };
+                let start = open[at].1;
+                open.truncate(at);
+                let has = |dir| all[start + 1..i].iter().any(|p| p.dir == dir);
+                let before = all[..start].iter().rev().map(|p| p.dir).find(|d| *d != Dir::Neutral);
+                let dir = match (has(Dir::Right), has(Dir::Left)) {
+                    (false, true) if before == Some(Dir::Left) => Dir::Left,
+                    (false, false) => continue,
+                    _ => Dir::Right,
+                };
+                all[start].dir = dir;
+                all[i].dir = dir;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Shapes a text and puts each of its lines into display order. Text without
+/// Arabic letters keeps its order.
+pub fn visual(text: &str) -> String {
+    text.split('\n').map(|line| ordered(&shape(line))).collect::<Vec<_>>().join("\n")
+}
+
+/// Puts one shaped line into display order.
+fn ordered(line: &str) -> String {
+    if !line.chars().any(is_rtl) {
+        return without_marks(line);
+    }
+    let mut all = pieces(line);
+    attach_signs(&mut all);
+    pair_brackets(&mut all);
     // A neutral (space, punctuation) between two runs of the same direction
     // takes that direction; otherwise it follows the line (right to left).
-    let strong = |from: usize, step: isize| -> Dir {
-        let mut i = from as isize + step;
-        while i >= 0 && (i as usize) < dirs.len() {
-            if dirs[i as usize] != Dir::Neutral {
-                return dirs[i as usize];
-            }
-            i += step;
-        }
-        Dir::Right
+    let strong = |mut places: Box<dyn Iterator<Item = &Piece> + '_>| -> Dir {
+        places.find(|p| p.dir != Dir::Neutral).map_or(Dir::Right, |p| p.dir)
     };
-    let resolved: Vec<Dir> = (0..chars.len())
-        .map(|i| match dirs[i] {
-            Dir::Neutral if strong(i, -1) == Dir::Left && strong(i, 1) == Dir::Left => Dir::Left,
+    let resolved: Vec<Dir> = (0..all.len())
+        .map(|i| match all[i].dir {
+            Dir::Neutral
+                if strong(Box::new(all[..i].iter().rev())) == Dir::Left
+                    && strong(Box::new(all[i + 1..].iter())) == Dir::Left =>
+            {
+                Dir::Left
+            }
             Dir::Neutral => Dir::Right,
             d => d,
         })
         .collect();
     // Reverse the whole line, then put each left-to-right run back in order.
-    let mut out: Vec<char> = Vec::with_capacity(chars.len());
-    let mut i = chars.len();
+    let mut out = String::with_capacity(line.len());
+    let mut i = all.len();
     while i > 0 {
         if resolved[i - 1] == Dir::Left {
             let end = i;
             while i > 0 && resolved[i - 1] == Dir::Left {
                 i -= 1;
             }
-            out.extend(&chars[i..end]);
+            all[i..end].iter().for_each(|piece| out.push_str(&piece.text));
         } else {
-            out.push(mirror(chars[i - 1]));
+            match all[i - 1].letter {
+                Some(c) => out.push(mirror(c)),
+                None => out.push_str(&all[i - 1].text),
+            }
             i -= 1;
         }
     }
-    out.into_iter().collect()
+    out
 }
 
 #[cfg(test)]
@@ -257,6 +364,60 @@ mod tests {
         assert_eq!(visual("(باب)"), format!("({})", rev(&shape("باب"))));
         // English stays as it is.
         assert_eq!(visual("Start server"), "Start server");
+    }
+
+    /// What stands in the middle of an Arabic line, as somebody sees it.
+    fn seen(part: &str) -> String {
+        let (before, after) = (rev(&shape("باب")), rev(&shape("بيت")));
+        let line = visual(&format!("باب {part} بيت"));
+        let inside = line.strip_prefix(&after).and_then(|rest| rest.strip_suffix(&before));
+        inside.expect("the Arabic words are at the ends").trim().to_string()
+    }
+
+    #[test]
+    fn commands_paths_keys_and_numbers_read_from_left_to_right() {
+        for part in [
+            "!save 1",
+            "connect 1.2.3.4:27017",
+            "password brains; connect 1.2.3.4:27017",
+            r"C:\Program Files (x86)\Steam",
+            r"C:\Games\",
+            "Ctrl+V",
+            "BOIII 3.1.0 (beta)",
+            "Social > Friends",
+            "50%",
+            "-5",
+            "1-3",
+            "zm_zod",
+            "box.gsc",
+            "4G/5G",
+            "/w",
+        ] {
+            assert_eq!(seen(part), part);
+        }
+        // The line ends with it, or begins.
+        assert_eq!(visual("باب !save 1"), format!("!save 1 {}", rev(&shape("باب"))));
+        assert_eq!(visual("!save 1 باب"), format!("{} !save 1", rev(&shape("باب"))));
+        // A bracket around a Latin word stays around it.
+        assert_eq!(visual("باب (DLC)."), format!(".(DLC) {}", rev(&shape("باب"))));
+        // Marks at the end of a sentence belong to the Arabic text.
+        assert_eq!(visual("باب BOIII!"), format!("!BOIII {}", rev(&shape("باب"))));
+    }
+
+    #[test]
+    fn an_isolated_part_keeps_its_own_order_and_its_place() {
+        let (one, two) = (isolated("~ Alex (2)!"), isolated("5: x"));
+        let line = visual(&format!("باب {one}: {two}"));
+        assert_eq!(line, format!("5: x :~ Alex (2)! {}", rev(&shape("باب"))));
+        assert_eq!(visual(&isolated("Alex")), "Alex", "no mark is drawn");
+        // An Arabic name in it, and a mark that was cut off by the end of a line.
+        assert_eq!(visual(&isolated("باب 1")), format!("1 {}", rev(&shape("باب"))));
+        assert_eq!(visual(&format!("باب {OPEN}a b")), format!("a b {}", rev(&shape("باب"))));
+    }
+
+    #[test]
+    fn every_line_is_put_into_order_for_itself() {
+        assert_eq!(visual("باب\nAlex"), format!("{}\nAlex", rev(&shape("باب"))));
     }
 
     fn rev(s: &str) -> String {

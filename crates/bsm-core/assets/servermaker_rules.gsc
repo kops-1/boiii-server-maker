@@ -17,7 +17,7 @@
 //   bsm_chat           1 = chat commands for players (!help)
 //   bsm_fresh_game     1 = start over when everybody has left
 //   bsm_afk_minutes    remove players who do nothing for that long; 0 = never
-//   bsm_welcome        text for players who join
+//   bsm_rules_welcome  text for players who join
 //
 // Every weapon used here comes from the map that is being played.
 #using scripts\shared\flag_shared;
@@ -38,6 +38,8 @@ autoexec function main()
     level.bsm_set = GetDvarString("bsm_set");
     level.bsm_set_upgraded = GetDvarInt("bsm_set_upgraded") != 0;
     level.bsm_order = [];
+    // Asked now: the menu script empties it when it loads the save.
+    level.bsm_continues = GetDvarString("bsm_autoload") != "";
 
     level thread bsm_on_connect();
     level thread bsm_prepare();
@@ -65,7 +67,7 @@ bsm_prepare()
     }
     start_round = GetDvarInt("bsm_start_round");
     // A saved game sets its own round.
-    if (start_round > 1 && GetDvarString("bsm_autoload") == "" && !level flag::get("start_zombie_round_logic"))
+    if (start_round > 1 && !level.bsm_continues && !level flag::get("start_zombie_round_logic"))
     {
         zm::set_round_number(start_round);
     }
@@ -268,11 +270,18 @@ bsm_hand_out(list, count, upgraded)
     }
 }
 
-bsm_give_set()
+// spawned: when the player came into the game this time.
+bsm_give_set(spawned)
 {
-    // Points, weapons and perks of a saved game come first.
-    if (level.bsm_set == "" || isdefined(self.bsm_restored))
+    if (level.bsm_set == "")
     {
+        return;
+    }
+    // Weapons of a saved game come first (see the menu script), but only this
+    // time. The gun game goes on with its next step.
+    if (isdefined(self.bsm_armed) && self.bsm_armed >= spawned)
+    {
+        self.bsm_step = Int(bsm_number(self.kills) / 15);
         return;
     }
     switch (level.bsm_set)
@@ -437,6 +446,7 @@ bsm_player()
     for (;;)
     {
         self waittill("spawned_player");
+        spawned = GetTime();
         wait 0.6;
         if (!self bsm_is_playing())
         {
@@ -447,13 +457,13 @@ bsm_player()
             self.bsm_played = true;
             self bsm_first_spawn();
         }
-        self bsm_give_set();
+        self bsm_give_set(spawned);
     }
 }
 
 bsm_first_spawn()
 {
-    welcome = GetDvarString("bsm_welcome");
+    welcome = GetDvarString("bsm_rules_welcome");
     if (welcome != "")
     {
         self iprintlnbold(welcome);
@@ -462,7 +472,8 @@ bsm_first_spawn()
     {
         self iprintln("Type ^3!help^7 in the chat for the commands of this server");
     }
-    if (GetDvarInt("bsm_catch_up") != 0 && isdefined(level.round_number) && level.round_number > 2)
+    // Who got the points of a saved game back has not missed those rounds.
+    if (GetDvarInt("bsm_catch_up") != 0 && !isdefined(self.bsm_restored) && isdefined(level.round_number) && level.round_number > 2)
     {
         points = (level.round_number - 1) * 500;
         if (points > 15000)
@@ -612,6 +623,14 @@ bsm_give_points(words)
         self iprintln("You have " + self.score + " points");
         return;
     }
+    // The game rounds points up to the next ten when it adds them, so the odd
+    // ones would come out of nothing.
+    amount = amount - amount % 10;
+    if (amount == 0)
+    {
+        self iprintln("The smallest amount is 10 points");
+        return;
+    }
     wanted = words[1];
     for (i = 2; i < words.size - 1; i++)
     {
@@ -621,7 +640,14 @@ bsm_give_points(words)
     {
         if (player != self && IsSubStr(ToLower(player.name), wanted))
         {
+            before = self.score;
             self zm_score::minus_to_player_score(amount);
+            // A GobbleGum makes the next purchase free, and this is none.
+            if (self.score != before - amount)
+            {
+                self iprintln("That did not work. Try again");
+                return;
+            }
             player zm_score::add_to_player_score(amount);
             self iprintln("You gave " + player.name + " " + amount + " points");
             player iprintlnbold(self.name + " gave you " + amount + " points");
@@ -682,6 +708,13 @@ bsm_zombies_left()
 
 bsm_counter()
 {
+    // The on-screen info has the same number, in the same corner if it is on
+    // the right. Asked once all scripts have started.
+    wait 0.5;
+    if (isdefined(level.bsm_hud_zombies) && level.bsm_hud_zombies)
+    {
+        return;
+    }
     text = NewHudElem();
     text.horzAlign = "right";
     text.vertAlign = "top";

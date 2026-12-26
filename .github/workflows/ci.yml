@@ -2,25 +2,69 @@ name: Windows CI
 
 on:
   push:
+    branches: ["**"] # a version tag is checked by release.yml, which calls this
   pull_request:
   workflow_dispatch:
+    inputs:
+      update_from:
+        description: Also try an update from this older version (a tag, such as v0.51.0)
+        default: ""
+  workflow_call:
+    inputs:
+      update_from:
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
   check-and-test:
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - name: Install stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
-          rustup default stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Rust version in rust-toolchain.toml
+        run: rustup toolchain install
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
+        timeout-minutes: 15 # they build in this time too; the tests themselves take one or two
         run: cargo test --workspace --locked
+
+  # Builds what a release ships, and installs, updates and removes it.
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      UPDATE_FROM: ${{ inputs.update_from }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Rust version in rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Build the installer and the portable zip
+        run: cargo xtask package
+      - name: Build the older version to update from
+        if: inputs.update_from != ''
+        shell: bash
+        run: |
+          # The older version has no rust-toolchain.toml of its own.
+          export RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          git fetch --depth 1 origin "refs/tags/$UPDATE_FROM:refs/tags/$UPDATE_FROM"
+          git worktree add ../older "$UPDATE_FROM"
+          cd ../older
+          cargo xtask package
+      - name: Install, update and remove it
+        shell: powershell
+        run: |
+          $old = if ($env:UPDATE_FROM) { '..\older\dist\BoiiiServerMakerSetup.exe' } else { '' }
+          .\installer\check.ps1 -OldSetup $old
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: |
+            dist/BoiiiServerMakerSetup.exe
+            dist/BoiiiServerMaker-portable.zip
+          if-no-files-found: error

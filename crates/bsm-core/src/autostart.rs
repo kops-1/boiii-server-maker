@@ -53,6 +53,36 @@ fn write(run: &RegKey, exe: &Path, on: bool) -> io::Result<()> {
 /// How long to wait for the network after signing in.
 const NETWORK: Duration = Duration::from_secs(120);
 
+/// Right after signing in a drive or another program may not be ready.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_secs(60);
+
+/// Starts until it works, for as long as it is `wanted`.
+fn try_a_few_times(
+    pause: Duration,
+    log: &dyn Fn(&str),
+    wanted: impl Fn() -> bool,
+    mut start: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    for turn in 1..TRIES {
+        match start() {
+            // Waiting does not bring back what the antivirus program took.
+            Err(e) if !matches!(e, Error::Blocked(_)) => {
+                if turn == 1 {
+                    log(&format!("The server did not start: {e}"));
+                    log("It is tried again a few times, a minute apart.");
+                }
+            }
+            done => return done,
+        }
+        std::thread::sleep(pause);
+        if !wanted() {
+            return Ok(());
+        }
+    }
+    start()
+}
+
 /// Starts the server after Windows was started. If the PC went off while the
 /// server ran, the players go on from the autosave, as after a crash.
 pub fn resume(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
@@ -68,12 +98,22 @@ pub fn resume(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
     while net::default_local_ip().is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(1));
     }
-    let resumed = match server::load_run(env) {
-        Some(run) => server::restart_crashed(env, &run, false, log)?,
-        None => false,
-    };
-    if !resumed {
-        server::start(env, log)?;
+    let left_over = server::load_run(env).is_some();
+    // Stopping or starting it by hand meanwhile ends this.
+    let wanted =
+        || server::status(env).state == State::Stopped && server::load_run(env).is_some() == left_over;
+    try_a_few_times(PAUSE, log, wanted, || {
+        let resumed = match server::load_run(env) {
+            Some(run) => server::restart_crashed(env, &run, false, log)?,
+            None => false,
+        };
+        if !resumed {
+            server::start(env, log)?;
+        }
+        Ok(())
+    })?;
+    if server::load_run(env).is_none() {
+        return Ok(()); // Stopped by hand.
     }
     if let Err(why) = public::keep_open(env, log) {
         // After a power cut the router may need longer than this PC.
@@ -94,6 +134,34 @@ pub fn resume(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_that_fails_after_signing_in_is_repeated() {
+        let said = std::cell::RefCell::new(Vec::new());
+        let log = |line: &str| said.borrow_mut().push(line.to_string());
+        let fails = |works_at: u32, blocked: bool, wanted: bool| {
+            let mut turn = 0;
+            let done = try_a_few_times(
+                Duration::ZERO,
+                &log,
+                || wanted,
+                || {
+                    turn += 1;
+                    match (turn == works_at, blocked) {
+                        (true, _) => Ok(()),
+                        (_, true) => Err(Error::Blocked("taken".into())),
+                        _ => Err(Error::Other("no drive".into())),
+                    }
+                },
+            );
+            (turn, done.is_ok())
+        };
+        assert_eq!(fails(3, false, true), (3, true));
+        assert_eq!(said.borrow().len(), 2, "told once");
+        assert_eq!(fails(0, false, true), (TRIES, false));
+        assert_eq!(fails(0, true, true), (1, false), "the antivirus program took it");
+        assert_eq!(fails(0, false, false), (1, true), "stopped by hand");
+    }
 
     /// In a registry file of its own: the real list of startup apps is not touched.
     #[test]

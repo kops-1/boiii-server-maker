@@ -12,7 +12,8 @@ const PAGE_HINT: &str = "This works while this window is open, and in the backgr
 
 const RESTART_HINT: &str = "Keeps a server that runs for weeks fresh. It waits until nobody is playing.";
 const EMPTY_HINT: &str = "Also closes the port on your router if the server was public.";
-const MESSAGES_HINT: &str = "One message per line. They take turns while somebody is playing.";
+const MESSAGES_HINT: &str = "One message per line. They take turns in the game's chat \
+    while somebody is playing. The In-game page has the same for the middle of the screen.";
 
 const DISCORD_HINT: &str = "Shows in a channel whether the server is online, the map and who is playing. \
     It is one message that is kept up to date, so nobody gets pinged. In Discord: Edit Channel, \
@@ -25,7 +26,7 @@ impl App {
         icon_label(ui, icons::INFO, PAGE_HINT, 13.5, MUTED);
         ui.add_space(8.0);
         card(ui, icons::CLOCK, "Schedule", |ui| self.schedule_card(ui));
-        card(ui, icons::ANNOUNCE, "Messages in the game", |ui| self.messages_card(ui));
+        card(ui, icons::ANNOUNCE, "Rotating messages in the chat", |ui| self.messages_card(ui));
         card(ui, icons::CHAT, "Discord", |ui| self.discord_card(ui, actions));
     }
 
@@ -33,7 +34,7 @@ impl App {
         let s = &mut self.settings;
         ui.horizontal(|ui| {
             switch(ui, &mut s.daily_restart, "Restart every day");
-            ui.label("Restart every day at");
+            label(ui, "Restart every day at");
             let time = format!("{:02}:00", s.restart_hour);
             if !s.daily_restart {
                 add_button(ui, false, egui::Button::new(time));
@@ -56,13 +57,13 @@ impl App {
             if switch(ui, &mut on, "Stop the server when nobody plays").changed() {
                 s.stop_when_empty = if on { 60 } else { 0 };
             }
-            ui.label("Stop the server after");
+            label(ui, "Stop the server after");
             let mut minutes = if on { s.stop_when_empty.max(5) } else { 60 };
             number(ui, on, &mut minutes, 5..=1440, "Minutes without players");
             if on {
                 s.stop_when_empty = minutes;
             }
-            ui.label("minutes without players");
+            label(ui, "minutes without players");
         });
         muted(ui, EMPTY_HINT);
     }
@@ -71,23 +72,23 @@ impl App {
         let s = &mut self.settings;
         ui.horizontal(|ui| {
             let mut on = s.announce_minutes > 0;
-            if switch(ui, &mut on, "Show messages in the game").changed() {
+            if switch(ui, &mut on, "Rotating messages in the chat").changed() {
                 s.announce_minutes = if on { 15 } else { 0 };
             }
-            ui.label("Show a message every");
+            label(ui, "Show a message every");
             let mut minutes = if on { s.announce_minutes.max(1) } else { 15 };
             number(ui, on, &mut minutes, 1..=240, "Minutes between two messages");
             if on {
                 s.announce_minutes = minutes;
             }
-            ui.label("minutes");
+            label(ui, "minutes");
         });
         if s.announce_minutes > 0 {
             let messages = egui::TextEdit::multiline(&mut s.announcements)
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .hint_text(example("Type !help to see the chat commands\nWe play every Friday at 8"));
-            named(ui.add(messages), "Messages, one in each line");
+            field(ui, true, messages, "Messages, one in each line");
         }
         muted(ui, MESSAGES_HINT);
     }
@@ -101,9 +102,9 @@ impl App {
             // Whoever knows the address can write into the channel.
             let webhook = egui::TextEdit::singleline(&mut self.settings.discord_webhook)
                 .password(true)
-                .desired_width(380.0)
+                .desired_width((ui.available_width() - 190.0).min(380.0))
                 .hint_text(example("https://discord.com/api/webhooks/..."));
-            named(ui.add(webhook), "Address of the Discord webhook");
+            field(ui, true, webhook, "Address of the Discord webhook");
             if button_if(ui, idle && valid, icons::SEND, "Check it").clicked() {
                 actions.push(Action::CheckDiscord);
             }

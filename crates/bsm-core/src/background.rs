@@ -4,6 +4,7 @@
 
 use crate::caretaker::Caretaker;
 use crate::error::{io_ctx, Error, Result};
+use crate::server::{self, Env};
 use crate::signal::{self, Signal};
 use crate::{autopilot, fsutil, paths, proc};
 use sha1::{Digest, Sha1};
@@ -19,7 +20,7 @@ pub const UNSEEN: &str = "--unseen";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How long one waits for another that has been asked to end. That one may be
 /// in the middle of starting a crashed server.
-const HAND_OVER: Duration = Duration::from_secs(60);
+pub const HAND_OVER: Duration = server::OTHERS_TURN;
 /// Nobody reads more than this.
 const MOST_NOTES: u64 = 256 * 1024;
 
@@ -63,6 +64,23 @@ pub fn on_duty(data_dir: &Path) -> Option<Signal> {
 
 pub fn is_on(data_dir: &Path) -> bool {
     signal::is_up(&sign(data_dir))
+}
+
+/// Tells whoever looks after a server when that is over: somebody has stopped
+/// it on purpose.
+#[derive(Default)]
+pub struct StoppedForGood {
+    looks: u32,
+}
+
+impl StoppedForGood {
+    /// In a row. A window that stops it may start it again right away.
+    const LOOKS: u32 = 10;
+
+    pub fn look(&mut self, env: &Env) -> bool {
+        self.looks = if server::is_stopped_on_purpose(env) { self.looks + 1 } else { 0 };
+        self.looks >= Self::LOOKS
+    }
 }
 
 /// Asks the one in the background to end, which can take a moment. Returns
@@ -161,6 +179,17 @@ mod tests {
         assert!(lines[1].ends_with(" The server stopped unexpectedly."), "{lines:?}");
         assert!(take_notes(data).is_empty());
         assert!(who(data).contains("window"));
+    }
+
+    #[test]
+    fn a_slow_restart_by_another_program_is_not_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::new(crate::settings::Settings::default(), tmp.path().into(), Vec::new());
+        let mut stopped = StoppedForGood::default();
+        let busy = fsutil::open_alone(&tmp.path().join("server.lock")).unwrap();
+        assert!((0..100).all(|_| !stopped.look(&env)), "it is stopped, and starts in a moment");
+        drop(busy);
+        assert_eq!((1..100).find(|_| stopped.look(&env)), Some(StoppedForGood::LOOKS));
     }
 
     #[test]

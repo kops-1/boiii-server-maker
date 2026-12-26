@@ -99,15 +99,19 @@ pub fn launch(env: &Env, install_client: bool, log: &dyn Fn(&str)) -> Result<Lau
     let way = Way::to(&plan.game_dir, log)?;
     let mut game = std::process::Command::new(way.dir.join(CLIENT_EXE)); // full path on purpose
     way.show(&mut game);
+    let mut args = client_arguments(plan.client_port);
+    if env.settings.password.is_empty() && server::status(env).state == server::State::Running {
+        args.push_str(&format!(" +connect 127.0.0.1:{}", plan.server_port));
+    }
     let child = game
-        .raw_arg(client_arguments(plan.client_port))
+        .raw_arg(&args)
         .current_dir(&way.dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
     let child = io_ctx(child, "start", &plan.exe)?;
-    log(&format!("Game started: \"{}\" {}", plan.exe.display(), client_arguments(plan.client_port)));
+    log(&format!("Game started: \"{}\" {}", plan.exe.display(), args));
     Ok(Launched { pid: child.id(), plan, already_running: false })
 }
 
@@ -166,10 +170,12 @@ pub fn add_favorite(env: &Env) -> Result<(bool, String)> {
 pub fn how_to_join(launched: &Launched, server_running: bool) -> String {
     let mut s = String::new();
     if !server_running {
-        s.push_str("Note: the server is not running yet. Press \"2. Start server\" and wait until it says RUNNING.\r\n");
+        s.push_str(
+            "Note: the server is not running yet. Start the server and wait until it says RUNNING.\r\n",
+        );
     }
     s.push_str(&format!(
-        "To join your server: wait for the game's main menu, press the ~ key (console), paste with Ctrl+V and press Enter.\r\nThe command is:  {}",
+        "To join your server: wait for the game's main menu, press the key below Esc (~) to open the console, paste with Ctrl+V and press Enter.\r\nThe command is:  {}",
         launched.plan.connect
     ));
     s
@@ -180,7 +186,7 @@ mod tests {
     use super::*;
     use crate::settings::Settings;
     use std::fs;
-    use std::net::{Ipv4Addr, UdpSocket};
+    use std::net::UdpSocket;
 
     struct Fake {
         _tmp: tempfile::TempDir,
@@ -210,7 +216,7 @@ mod tests {
     #[test]
     fn arguments_and_ports() {
         assert_eq!(client_arguments(27018), "-launch +set net_port \"27018\"");
-        let held = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let held = UdpSocket::bind((crate::net::everywhere(), 0)).unwrap();
         let server_port = held.local_addr().unwrap().port();
         let p = pick_client_port(server_port).unwrap();
         // (Other tests open ports at the same time, so only the rule itself is checked.)

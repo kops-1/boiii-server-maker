@@ -10,9 +10,12 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const START: &str = "CRASH DETECTED";
-/// Written when the report is complete, if the process goes on.
+/// The whole line: a player can have these words in the name or say them, but
+/// not without something else in that line.
+const START: &str = "========== CRASH DETECTED ==========";
+/// Begins a line. Written when the report is complete, if the process goes on.
 const OVER: &str = "Server crash: ";
+const SCRIPT: &str = "The GSC script '";
 /// Longer than writing the report takes.
 const WRITING: Duration = Duration::from_secs(20);
 /// Newest reports that are looked at: the game writes some of its own.
@@ -66,14 +69,16 @@ impl Said {
         let mut said: Option<Said> = None;
         for line in output.lines() {
             let line = without_colours(line);
-            if line.contains(START) {
+            if line.trim_end() == START {
                 // The same crash again, or another one later on.
                 said = said.filter(|s| !s.over).or_else(|| Some(Said::default()));
                 continue;
             }
             let Some(said) = &mut said else { continue };
-            said.over |= line.contains(OVER);
-            said.script = said.script.take().or_else(|| script_in(&line));
+            said.over |= line.starts_with(OVER);
+            if line.starts_with(SCRIPT) && said.script.is_none() {
+                said.script = script_in(&line);
+            }
             let Some((name, value)) = line.split_once(':') else { continue };
             let place = match name.trim() {
                 "Exception" => &mut said.exception,
@@ -107,7 +112,7 @@ impl Said {
 
 /// `The GSC script 'custom_scripts/zm/hud.gsc' was running when the game crashed`
 fn script_in(text: &str) -> Option<String> {
-    let (_, rest) = text.split_once("The GSC script '")?;
+    let (_, rest) = text.split_once(SCRIPT)?;
     let (path, rest) = rest.split_once('\'')?;
     if !rest.starts_with(" was running") {
         return None;
@@ -216,6 +221,22 @@ mod tests {
         fs::write(&log, format!("{LINES}Server crash: EXCEPTION_ACCESS_VIOLATION (0xC0000005) at x\n"))
             .unwrap();
         assert_eq!(find_with(&log, false, &tmp.path().join("none")), Some(bare));
+    }
+
+    #[test]
+    fn a_name_or_a_message_is_no_crash() {
+        for line in [
+            "CRASH DETECTED: hi",
+            "kops: ========== CRASH DETECTED ==========",
+            "========== CRASH DETECTED ==========: hi",
+            "say;0;1;^1CRASH DETECTED;hi",
+        ] {
+            assert!(Said::in_text(&format!("Loading map zm_zod\n{line}\nmore\n")).is_none(), "{line}");
+        }
+        // Nor do they add to a real one.
+        let chat = "x: Server crash: y\nx: The GSC script 'a.gsc' was running when\n";
+        let said = Said::in_text(&format!("{LINES}{chat}")).unwrap();
+        assert_eq!((said.over, said.script), (false, None));
     }
 
     #[test]

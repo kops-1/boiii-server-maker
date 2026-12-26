@@ -1,0 +1,7 @@
+# The compiler that the released programs are built with. rustup fetches it by
+# itself. Raise it on purpose, and run all checks with the new one.
+[toolchain]
+channel = "1.98.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]

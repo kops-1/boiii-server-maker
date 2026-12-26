@@ -68,27 +68,30 @@ impl App {
                 0 => self.log.iter().map(|line| (line.as_str(), line_color(line))).collect(),
                 _ => self.server_log.iter().map(|l| (l.text.as_str(), tone_color(l.tone))).collect(),
             };
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if button(ui, icons::COPY, "Copy all").clicked() {
                     actions.push(Action::Copy(joined(&lines).replace('\n', "\r\n"), "Log"));
                 }
                 let report = button_if(ui, self.busy.is_none(), icons::REPORT, "Copy problem report");
-                if report.on_hover_text(REPORT_HINT).clicked() {
+                if report.on_hover(REPORT_HINT).clicked() {
                     actions.push(Action::Report);
                 }
                 if button(ui, icons::FOLDER, "Data folder").clicked() {
                     actions.push(Action::Open(paths::data_dir()));
                 }
+                if ui.available_width() < 140.0 {
+                    ui.end_row();
+                }
                 let search = egui::TextEdit::singleline(&mut self.log_search).hint_text(example("Search"));
-                let search = ui.add(search.desired_width(ui.available_width().min(220.0)));
-                named(search, "Search the log");
+                field(ui, true, search.desired_width(ui.available_width().min(220.0)), "Search the log");
             });
 
+            let nothing = line("Nothing yet. What the server writes appears here once it was started.");
             let words = self.log_search.trim().to_lowercase();
             let mut shown = lines;
             shown.retain(|(line, _)| words.is_empty() || line.to_lowercase().contains(&words));
             if self.log_view == 1 && self.server_log.is_empty() {
-                shown.push(("Nothing yet. What the server writes appears here once it was started.", MUTED));
+                shown.push((&nothing, MUTED));
             }
             let text = joined(&shown);
             let console = 46.0;
@@ -123,9 +126,8 @@ impl App {
             let input = egui::TextEdit::singleline(&mut self.console_line)
                 .font(egui::TextStyle::Monospace)
                 .desired_width(ui.available_width() - 100.0)
-                .interactive(running)
                 .hint_text(example(hint));
-            let input = named(ui.add_enabled(running, input), "Command for the server's console");
+            let input = field(ui, running, input, "Command for the server's console");
             if input.has_focus() {
                 // The commands from before, as in every console.
                 let (up, down) =

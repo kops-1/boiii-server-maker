@@ -219,6 +219,9 @@ pub fn checks(env: &Env) -> Vec<Check> {
     } else {
         Check { name: "Server config", state: Todo, detail: "will be written".into() }
     });
+    if let Some(detail) = unreadable_config(env) {
+        out.push(Check { name: "Your own settings", state: Missing, detail });
+    }
 
     let s = &env.settings;
     let mut extras = Vec::new();
@@ -267,7 +270,8 @@ pub fn checks(env: &Env) -> Vec<Check> {
         Check {
             name: "BOIII data",
             state: Info,
-            detail: "not there yet. Setup and the first start download it (8 MB).".into(),
+            detail: "not there yet, or not complete. Setup and the next start download what is missing (up to 8 MB)."
+                .into(),
         }
     } else {
         Check { name: "BOIII data", state: Ok, detail: env.boiii_dir.join("data").display().to_string() }

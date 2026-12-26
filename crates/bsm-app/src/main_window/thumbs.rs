@@ -50,17 +50,31 @@ pub fn find_video(game_dir: &Path, map: &str) -> Option<PathBuf> {
     found.into_iter().next()
 }
 
+/// Graphics cards refuse larger pictures, and the window would close with that.
+const MOST_PIXELS: u32 = 4096;
+const MOST_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Whether the window can show this file. Reads only its beginning.
+fn showable(file: &Path) -> bool {
+    let size = || {
+        let reader = image::ImageReader::open(file).ok()?.with_guessed_format().ok()?;
+        reader.into_dimensions().ok()
+    };
+    std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() <= MOST_BYTES)
+        && size().is_some_and(|(width, height)| width.max(height) <= MOST_PIXELS)
+}
+
 /// Picture file for a map, if there is one already. Never does slow work.
 pub fn existing(item: &Item, data_dir: &Path) -> Option<PathBuf> {
     match item.kind {
         Kind::WorkshopMap | Kind::Mod => ["previewimage.png", "preview.jpg", "loadingimage.png"]
             .iter()
             .map(|n| item.path.join(n))
-            .find(|p| p.is_file()),
+            .find(|p| showable(p)),
         Kind::OfficialMap => {
             // A picture the user put there wins: <data>\thumbs\<map>.png
             let p = cache_dir(data_dir).join(format!("{}.png", item.name));
-            p.is_file().then_some(p)
+            showable(&p).then_some(p)
         }
     }
 }
@@ -68,11 +82,15 @@ pub fn existing(item: &Item, data_dir: &Path) -> Option<PathBuf> {
 /// Makes the cached picture of an official map from its loading movie.
 /// Slow (Windows decodes the movie); call from a worker thread.
 pub fn make_official(map: &str, game_dir: &Path, data_dir: &Path) -> Option<PathBuf> {
+    let dir = cache_dir(data_dir);
+    let out = dir.join(format!("{map}.png"));
+    if out.exists() {
+        // One of the user's that cannot be shown. It is not ours to replace.
+        return None;
+    }
     let video = find_video(game_dir, map)?;
     let (width, height, rgba) = shell_thumbnail(&video, 480, 270)?;
-    let dir = cache_dir(data_dir);
     std::fs::create_dir_all(&dir).ok()?;
-    let out = dir.join(format!("{map}.png"));
     image::save_buffer(&out, &rgba, width, height, image::ColorType::Rgba8).ok()?;
     Some(out)
 }
@@ -151,4 +169,57 @@ unsafe fn bitmap_to_rgba(hbitmap: *mut c_void) -> Option<(u32, u32, Vec<u8>)> {
         px[3] = 255;
     }
     Some((w as u32, h as u32, buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The beginning of a PNG file that says how large it is.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(1, 1).write_to(&mut file, image::ImageFormat::Png).unwrap();
+        let mut file = file.into_inner();
+        file[16..20].copy_from_slice(&width.to_be_bytes());
+        file[20..24].copy_from_slice(&height.to_be_bytes());
+        let mut crc = !0u32;
+        for byte in &file[12..29] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        file[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        file
+    }
+
+    #[test]
+    fn a_picture_that_is_too_large_is_not_shown() {
+        let tmp = std::env::temp_dir().join(format!("bsm-thumbs-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut item = Item {
+            kind: Kind::WorkshopMap,
+            id: "1".into(),
+            name: "zm_a".into(),
+            title: "A".into(),
+            path: tmp.clone(),
+        };
+        let (first, second) = (tmp.join("previewimage.png"), tmp.join("loadingimage.png"));
+        std::fs::write(&first, png(4096, 4096)).unwrap();
+        assert_eq!(existing(&item, &tmp).as_ref(), Some(&first));
+        std::fs::write(&first, png(8, 9000)).unwrap();
+        assert_eq!(existing(&item, &tmp), None);
+        std::fs::write(&second, png(640, 360)).unwrap();
+        assert_eq!(existing(&item, &tmp).as_ref(), Some(&second), "the next one is taken");
+        std::fs::File::options().write(true).open(&second).unwrap().set_len(MOST_BYTES + 1).unwrap();
+        assert_eq!(existing(&item, &tmp), None);
+
+        // One of the user's for a map of the game.
+        item.kind = Kind::OfficialMap;
+        let own = cache_dir(&tmp).join("zm_a.png");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, png(9000, 8)).unwrap();
+        assert_eq!(existing(&item, &tmp), None);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
 }

@@ -1,6 +1,6 @@
 //! Scores tab: the best finished games, and the players in all of them.
 
-use crate::i18n::{t, tf, tlf};
+use crate::i18n::{name, tf, tlf};
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, App};
@@ -27,7 +27,7 @@ fn medal(rank: usize) -> Color32 {
 fn rank_label(ui: &mut egui::Ui, rank: usize) {
     if rank <= 3 {
         let place = format!("Place {rank}");
-        named(icon_label(ui, icons::SCORES, "", 17.0, medal(rank)), &place).on_hover_text(place);
+        named(icon_label(ui, icons::SCORES, "", 17.0, medal(rank)), &place).on_hover(&place);
     } else {
         ui.label(RichText::new(format!("{rank}.")).size(15.0).color(MUTED));
     }
@@ -48,6 +48,28 @@ fn grouped(number: u64) -> String {
 
 impl App {
     pub(crate) fn scores_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(last) = &self.recap {
+            card(ui, icons::STAR, "Team challenge", |ui| {
+                let map = self.discovery.map_title(&last.map);
+                let summary = tf(
+                    "Last game on {} · Round {} · Map record {}",
+                    &[&map, &last.round.to_string(), &last.best_round.to_string()],
+                );
+                ui.label(RichText::new(summary).strong());
+                let label = tf("{} / 100 team headshots", &[&last.headshots.to_string()]);
+                let progress = last.headshots as f32 / scores::TEAM_GOAL as f32;
+                ui.add(egui::ProgressBar::new(progress.min(1.0)).text(label).fill(if progress >= 1.0 {
+                    GOOD
+                } else {
+                    ACCENT_BUTTON
+                }));
+                if progress >= 1.0 {
+                    icon_label(ui, icons::SCORES, "Challenge complete!", 15.0, GOOD);
+                }
+            });
+        } else {
+            muted(ui, "Team challenge: get 100 headshots together in one game.");
+        }
         let mut by_player = self.scores_by_player;
         let title = if by_player { "Best players" } else { "Best games" };
         card_with(
@@ -55,8 +77,8 @@ impl App {
             icons::SCORES,
             title,
             |ui| {
-                ui.selectable_value(&mut by_player, true, t("Players"));
-                ui.selectable_value(&mut by_player, false, t("Games"));
+                pick(ui, &mut by_player, true, "Players");
+                pick(ui, &mut by_player, false, "Games");
             },
             |ui| {
                 switch_row(ui, &mut self.settings.scoreboard, "Record finished games", RECORD_HINT);
@@ -85,7 +107,7 @@ impl App {
                 ui.end_row();
                 for (index, total) in scores::totals(&self.scores).iter().take(SHOWN_GAMES).enumerate() {
                     rank_label(ui, index + 1);
-                    ui.label(RichText::new(&total.name).strong());
+                    ui.label(RichText::new(line(&name(&total.name))).strong());
                     ui.label(grouped(total.kills));
                     let share = (total.headshots * 100).checked_div(total.kills).unwrap_or(0);
                     ui.label(format!("{} ({share}%)", grouped(total.headshots)));
@@ -103,7 +125,7 @@ impl App {
             ui.horizontal(|ui| {
                 rank_label(ui, rank);
                 ui.label(RichText::new(tf("Round {}", &[&game.round.to_string()])).size(18.0).strong());
-                ui.label(RichText::new(self.discovery.map_title(&game.map)).size(15.0));
+                ui.label(RichText::new(line(&name(&self.discovery.map_title(&game.map)))).size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     muted(ui, &scores::date_text(game.when));
                 });
@@ -111,7 +133,7 @@ impl App {
             let grid = egui::Grid::new(("game", rank)).num_columns(5).spacing([22.0, 3.0]);
             grid.min_col_width(70.0).show(ui, |ui| {
                 for p in &game.players {
-                    ui.label(RichText::new(&p.name).strong());
+                    ui.label(RichText::new(line(&name(&p.name))).strong());
                     muted(ui, &tlf("{} kills", &[&grouped(p.kills.into())]));
                     muted(ui, &tlf("{} headshots", &[&grouped(p.headshots.into())]));
                     muted(ui, &tlf("{} points", &[&grouped(p.points.into())]));

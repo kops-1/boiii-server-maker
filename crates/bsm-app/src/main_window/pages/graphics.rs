@@ -1,9 +1,9 @@
 //! Graphics tab: changes to how the game looks that every player sees
 //! without installing anything.
 
-use crate::i18n::{t, tl, tlf};
+use crate::i18n::{tl, tlf};
 use crate::theme::*;
-use crate::widgets::{card, muted, paragraph, switch_row};
+use crate::widgets::{card, muted, paragraph, pick, switch_row};
 use crate::{icons, App};
 use bsm_core::boiii;
 use bsm_core::content::OFFICIAL_MAPS;
@@ -35,8 +35,8 @@ impl App {
     }
 
     fn display_card(&mut self, ui: &mut egui::Ui) {
-        switch_row(ui, &mut self.settings.fog_off, &t("Fog off"), &tl(FOG_HINT));
-        switch_row(ui, &mut self.settings.dof_off, &t("No aiming blur"), &tl(DOF_HINT));
+        switch_row(ui, &mut self.settings.fog_off, "Fog off", FOG_HINT);
+        switch_row(ui, &mut self.settings.dof_off, "No aiming blur", DOF_HINT);
         ui.add_space(4.0);
         let needed = boiii::CLIENT_DVARS;
         match self.discovery.server_boiii {
@@ -61,9 +61,9 @@ impl App {
         muted(ui, &tl("A colour grade the map itself has, for every player. Only some maps have one."));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.settings.map_look, String::new(), t("Normal"));
+            pick(ui, &mut self.settings.map_look, String::new(), "Normal");
             for look in &LOOKS {
-                ui.selectable_value(&mut self.settings.map_look, look.name.to_string(), t(look.title));
+                pick(ui, &mut self.settings.map_look, look.name.to_string(), look.title);
             }
         });
         let Some(look) = visuals::look(&self.settings.map_look) else {
@@ -86,8 +86,10 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(mark).color(color).strong());
                 let name_color = if support == Support::Yes { INK } else { MUTED };
-                ui.label(RichText::new(title).color(name_color));
-                muted(ui, &tl(support.reason()));
+                ui.vertical(|ui| {
+                    ui.add(egui::Label::new(RichText::new(title).color(name_color)).truncate());
+                    muted(ui, support.reason());
+                });
             });
         }
         let with: Vec<String> =

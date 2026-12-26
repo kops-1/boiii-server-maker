@@ -6,8 +6,12 @@
 //!   to install appended to it.
 //! * `BoiiiServerMaker-portable.zip`: the same files to unpack anywhere.
 //!
-//! The installer contains only this project's own programs and a readme.
-//! No game files, no BOIII client.
+//! The installer contains only this project's own programs, a readme and the
+//! licences. No game files, no BOIII client.
+//!
+//! `cargo xtask licenses` only writes `dist\THIRD-PARTY-LICENSES.txt`.
+
+mod licenses;
 
 use std::fs;
 use std::io::{Cursor, Write};
@@ -22,6 +26,7 @@ const PROGRAMS: [(&str, &str); 3] = [
 ];
 const STUB: &str = "bsm-setup-stub.exe";
 const OUTPUT: &str = "BoiiiServerMakerSetup.exe";
+const NOTICES: &str = "THIRD-PARTY-LICENSES.txt";
 const PORTABLE_OUTPUT: &str = "BoiiiServerMaker-portable.zip";
 
 fn main() {
@@ -32,7 +37,12 @@ fn main() {
         "package" if !output.contains(['/', '\\']) && output.to_lowercase().ends_with(".exe") => {
             package(&output)
         }
-        _ => Err("usage: cargo xtask package [InstallerFileName.exe]".to_string()),
+        "licenses" => licenses::third_party(&workspace_root()).and_then(|text| {
+            let dist = workspace_root().join("dist");
+            fs::create_dir_all(&dist).map_err(|e| e.to_string())?;
+            fs::write(dist.join(NOTICES), text).map_err(|e| e.to_string())
+        }),
+        _ => Err("usage: cargo xtask package [InstallerFileName.exe], or cargo xtask licenses".to_string()),
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -46,6 +56,8 @@ fn workspace_root() -> PathBuf {
 
 fn package(output: &str) -> Result<(), String> {
     let root = workspace_root();
+    // First, because it takes a second and the build some minutes.
+    let notices = notices(&root)?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
 
     // The programs that get shipped are built separately with source paths
@@ -66,7 +78,7 @@ fn package(output: &str) -> Result<(), String> {
         .current_dir(&root)
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
         .env("CARGO_TARGET_DIR", &target_dir)
-        .args(["build", "--release", "-p", "bsm-app", "-p", "bsm-setup"])
+        .args(["build", "--release", "--locked", "-p", "bsm-app", "-p", "bsm-setup"])
         .status()
         .map_err(|e| format!("could not run cargo: {e}"))?;
     if !status.success() {
@@ -89,7 +101,7 @@ fn package(output: &str) -> Result<(), String> {
         }
     }
     println!("Installer files:");
-    let zip_bytes = zip_programs(&root, &release, Layout::Installer)?;
+    let zip_bytes = zip_programs(&root, &release, &notices, Layout::Installer)?;
 
     let stub_path = release.join(STUB);
     let stub = fs::read(&stub_path).map_err(|e| format!("{}: {e}", stub_path.display()))?;
@@ -99,7 +111,7 @@ fn package(output: &str) -> Result<(), String> {
     // The portable version: the same programs in a folder, plus `portable.txt`,
     // which makes them keep their data in a `data` folder beside them.
     let portable = dist.join(PORTABLE_OUTPUT);
-    let portable_bytes = zip_programs(&root, &release, Layout::Portable)?;
+    let portable_bytes = zip_programs(&root, &release, &notices, Layout::Portable)?;
     fs::write(&portable, &portable_bytes).map_err(|e| format!("{}: {e}", portable.display()))?;
     println!("Portable zip written: {} ({} KB)", portable.display(), portable_bytes.len() / 1024);
 
@@ -126,8 +138,25 @@ enum Layout {
     Portable,
 }
 
-/// Zips the release programs and the user guide.
-fn zip_programs(root: &Path, release: &Path, layout: Layout) -> Result<Vec<u8>, String> {
+/// The licences, as (file inside the package, content). `.txt`, so that a
+/// double-click opens them.
+fn notices(root: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let read = |path: PathBuf| fs::read(&path).map_err(|e| format!("{}: {e}", path.display()));
+    Ok(vec![
+        ("LICENSE.txt".into(), read(root.join("LICENSE"))?),
+        ("LICENSE-icons.txt".into(), read(root.join("assets").join("icons").join("LICENSE.txt"))?),
+        (NOTICES.into(), licenses::third_party(root)?.into_bytes()),
+        ("LICENSES-rust-library.html".into(), licenses::rust_library(root)?),
+    ])
+}
+
+/// Zips the release programs, the user guide and the licences.
+fn zip_programs(
+    root: &Path,
+    release: &Path,
+    notices: &[(String, Vec<u8>)],
+    layout: Layout,
+) -> Result<Vec<u8>, String> {
     let folder = match layout {
         Layout::Installer => "",
         Layout::Portable => "BoiiiServerMaker/",
@@ -139,11 +168,7 @@ fn zip_programs(root: &Path, release: &Path, layout: Layout) -> Result<Vec<u8>, 
     }
     let readme = root.join("installer").join("README.txt");
     files.push(("README.txt".into(), fs::read(&readme).map_err(|e| format!("{}: {e}", readme.display()))?));
-    let licence = root.join("assets").join("icons").join("LICENSE.txt");
-    files.push((
-        "LICENSE-icons.txt".into(),
-        fs::read(&licence).map_err(|e| format!("{}: {e}", licence.display()))?,
-    ));
+    files.extend(notices.iter().cloned());
     if layout == Layout::Portable {
         files.push(("portable.txt".into(), Vec::new()));
     }
@@ -161,4 +186,73 @@ fn zip_programs(root: &Path, release: &Path, layout: Layout) -> Result<Vec<u8>, 
     }
     zip.finish().map_err(|e| e.to_string())?;
     Ok(zip_bytes.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Links that open in the browser when somebody presses a button, other
+    /// names of discord.com, which is what is asked, and names in examples.
+    const NOT_CONTACTED: [&str; 9] = [
+        "canary.discord.com",
+        "discordapp.com",
+        "example.gg",
+        "name.joinmc.link",
+        "playit.gg",
+        "ptb.discord.com",
+        "schemas.xmlsoap.org",
+        "steamcommunity.com",
+        "store.steampowered.com",
+    ];
+
+    fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("tests.rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// Names like `api.github.com` in the code, without comments and tests.
+    fn hosts(code: &str) -> Vec<String> {
+        let code = code.split("#[cfg(test)]\nmod ").next().unwrap_or_default();
+        let lines = code.lines().filter(|l| !l.trim_start().starts_with("//"));
+        let words = lines.flat_map(|l| l.split(|c: char| !(c.is_ascii_alphanumeric() || ".-".contains(c))));
+        let is_host = |w: &&str| {
+            let ending = w.rsplit_once('.').map(|(_, ending)| ending);
+            ending.is_some_and(|e| ["com", "net", "org", "lol", "gg", "io", "dev", "link"].contains(&e))
+                && w.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && !w.starts_with("self.")
+        };
+        words.filter(is_host).map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_guides_name_every_address_that_is_contacted() {
+        let root = workspace_root();
+        let mut files = Vec::new();
+        sources(&root.join("crates"), &mut files);
+        let mut all: Vec<String> =
+            files.iter().flat_map(|f| hosts(&fs::read_to_string(f).unwrap().replace("\r\n", "\n"))).collect();
+        all.sort();
+        all.dedup();
+        for known in ["api.ipify.org", "master.ezz.lol", "stun.cloudflare.com", "steamcdn-a.akamaihd.net"] {
+            assert!(all.iter().any(|h| h == known), "{known} is not found in the code any more");
+        }
+        for guide in ["README.md", "installer/README.txt"] {
+            let text = fs::read_to_string(root.join(guide)).unwrap();
+            let (_, section) = text.split_once("What this program contacts, and when").unwrap();
+            for host in &all {
+                let known = NOT_CONTACTED.iter().any(|n| n.contains(host.as_str()));
+                assert!(
+                    known || section.contains(host.as_str()),
+                    "{guide} does not say when {host} is contacted"
+                );
+            }
+        }
+    }
 }

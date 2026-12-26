@@ -1,0 +1,45 @@
+{
+  "game_dir": "D:\\Games\\Call of Duty Black Ops III",
+  "server_dir": "E:\\Servers\\UnrankedServer",
+  "port": 27025,
+  "map": "zm_factory",
+  "server_name": "Friday Zombies",
+  "password": "made-up-42",
+  "max_players": 3,
+  "steam_user": "made_up_account",
+  "mod_id": "1234567890",
+  "menu": true,
+  "menu_players": "alex,kim",
+  "god_all": true,
+  "ammo_all": true,
+  "start_points": 2500,
+  "start_perks": true,
+  "instakill_all": true,
+  "double_points": true,
+  "keep_perks": true,
+  "playit_address": "made-up.joinmc.link:12345",
+  "use_playit": true,
+  "presets": {
+    "Town with cheats": {
+      "map": "zm_town",
+      "mod_id": "1234567890",
+      "menu": true,
+      "menu_players": "alex",
+      "god_all": false,
+      "ammo_all": true,
+      "start_points": 5000,
+      "start_perks": true,
+      "instakill_all": false,
+      "double_points": true,
+      "keep_perks": true,
+      "rotation": []
+    }
+  },
+  "rotation": [
+    "zm_factory",
+    "zm_zod"
+  ],
+  "scoreboard": false,
+  "autosave": true,
+  "continue_save": "2"
+}

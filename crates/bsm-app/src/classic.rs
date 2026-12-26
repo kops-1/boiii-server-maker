@@ -10,16 +10,16 @@ extern crate native_windows_gui as nwg;
 use bsm_core::background::{self, TakeOver};
 use bsm_core::caretaker::{self, Caretaker};
 use bsm_core::server::{self, Env, Seen, SetupOptions, State};
-use bsm_core::settings::Settings;
+use bsm_core::settings::{Follower, Settings};
 use bsm_core::{
-    crash, install, left_out, net, netcheck, paths, public, sent_invite, steamcmd, Error, APP_TITLE,
+    crash, fsutil, install, left_out, net, netcheck, paths, public, sent_invite, steamcmd, Error, APP_TITLE,
 };
 use std::cell::{Cell, RefCell};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -181,7 +181,9 @@ impl App {
 
     /// Settings as currently shown in the window.
     fn collect(&self) -> Result<Settings, String> {
-        let mut s = Settings::load(&paths::data_dir());
+        let read = Settings::read(&paths::data_dir());
+        let (mut s, _) =
+            read.map_err(|e| format!("Your settings could not be read, so nothing was done. {e}"))?;
         s.port = self
             .port
             .text()
@@ -283,7 +285,7 @@ impl App {
             },
             nwg::MessageChoice::No => {
                 self.run_job("Stop server", |env, log, tx| {
-                    public::stop(env, log)?;
+                    public::stop_for_players(env, log)?;
                     let _ = tx.send(Msg::Close);
                     Ok(())
                 });
@@ -347,9 +349,10 @@ impl App {
             if let Err(e) = crash::contained(|| job(&env, &log, &tx)).and_then(|result| result) {
                 let _ = tx.send(Msg::Error(e.to_string()));
             }
-            let port = Settings::load(&env.data_dir).port;
-            if port != settings.port {
-                let _ = tx.send(Msg::Port(port));
+            if let Ok((now, None)) = Settings::read(&env.data_dir) {
+                if now.port != settings.port {
+                    let _ = tx.send(Msg::Port(now.port));
+                }
             }
             if let Ok(found) = crash::contained(|| refresh_msg(settings)) {
                 let _ = tx.send(found);
@@ -421,8 +424,7 @@ impl App {
                         left_out::use_all_again(&env.data_dir)?;
                     }
                 }
-                public::close(env, log);
-                server::start(env, log)?;
+                public::start_at_home(env, log)?;
                 if env.settings.menu {
                     log("Mod menu in the game: hold AIM and press MELEE to open. FIRE = down, AIM = up, USE = select, MELEE = back.");
                 }
@@ -767,9 +769,28 @@ fn embedded_icon() -> Option<nwg::Icon> {
     nwg::EmbedResource::load(None).ok()?.icon(1, None)
 }
 
-fn build() -> Result<Rc<App>, nwg::NwgError> {
-    let data = paths::data_dir();
-    let settings = Settings::load(&data);
+/// A backup or antivirus program can hold the file for a while.
+fn read_settings() -> Settings {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match Settings::read(&paths::data_dir()) {
+            Ok((settings, damage)) => {
+                if let Some(damage) = damage {
+                    nwg::simple_message(APP_TITLE, &damage.explain());
+                    fsutil::damage_news(); // told already
+                }
+                return settings;
+            }
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(500)),
+            Err(e) => nwg::fatal_message(
+                APP_TITLE,
+                &format!("Your settings could not be read, and nothing was changed. {e}"),
+            ),
+        }
+    }
+}
+
+fn build(settings: Settings) -> Result<Rc<App>, nwg::NwgError> {
     let mut app = App::default();
     let (tx, rx) = channel();
     app.tx = Some(tx);
@@ -924,7 +945,7 @@ fn build() -> Result<Rc<App>, nwg::NwgError> {
     button(&mut app.btn_start, "2. Start server", 148, 516, 130)?;
     button(&mut app.btn_play, "3. Play", 286, 516, 110)?;
     button(&mut app.btn_stop, "Stop server", 404, 516, 120)?;
-    button(&mut app.btn_copy, "Copy connect command", 532, 516, 180)?;
+    button(&mut app.btn_copy, "Copy invite", 532, 516, 180)?;
     button(&mut app.btn_join, "How friends join", 720, 516, 150)?;
     button(&mut app.btn_steam, "Install server through Steam", 10, 550, 210)?;
     button(&mut app.btn_steamcmd, "Download with steamcmd", 230, 550, 190)?;
@@ -966,9 +987,11 @@ fn start_status_poller(tx: Sender<Msg>, wake: nwg::NoticeSender) {
         bell.notice();
     };
     let mut seen = None;
+    let mut settings = Follower::default();
     let look = move || {
         let data = paths::data_dir();
-        let env = Env::new(Settings::load(&data), data, Vec::new());
+        let Ok(now) = settings.look(&data) else { return true };
+        let env = Env::new(now, data, Vec::new());
         let st = server::status(&env);
         seen = Seen::next(seen, &st, Instant::now());
         let trouble = seen.and_then(|seen| seen.trouble(&st, Instant::now()));
@@ -988,6 +1011,7 @@ fn start_status_poller(tx: Sender<Msg>, wake: nwg::NoticeSender) {
             let _ = tx.send(Msg::Log(line.to_string()));
             wake.notice();
         };
+        fsutil::damage_news().iter().for_each(|news| log(news));
         take_over.look(&mut care, &env.data_dir, &log);
         care.look(&env, &st, public.as_ref(), false, &log);
         true
@@ -1010,7 +1034,7 @@ fn main() {
     }
     crash::write_down(paths::data_dir());
     set_ui_font();
-    let app = match build() {
+    let app = match build(read_settings()) {
         Ok(app) => app,
         Err(e) => nwg::fatal_message(APP_TITLE, &format!("Could not build the window: {e}")),
     };

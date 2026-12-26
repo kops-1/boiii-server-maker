@@ -3,6 +3,7 @@
 //! messages are the ones that BOIII's client shows.
 
 use crate::content::Needed;
+use crate::direct;
 use crate::settings::Settings;
 
 /// From where the server can be reached with the invite that is shown.
@@ -13,16 +14,19 @@ pub enum Reach {
     /// The home network and a VPN.
     Home,
     Internet,
+    /// With the server's friend code (see [`crate::direct`]).
+    Friends,
     Tunnel,
 }
 
 impl Reach {
-    /// `open`: the server is open to the internet.
-    pub fn of(s: &Settings, running: bool, open: bool) -> Reach {
+    /// `open`: the address for players on the internet, if there is one.
+    pub fn of(s: &Settings, running: bool, open: Option<&str>) -> Reach {
         match (running, s.tunnel_address(), open) {
             (false, ..) => Reach::Nowhere,
             (_, Some(_), _) => Reach::Tunnel,
-            (.., true) => Reach::Internet,
+            (.., Some(address)) if direct::code_in(address).is_some() => Reach::Friends,
+            (.., Some(_)) => Reach::Internet,
             _ => Reach::Home,
         }
     }
@@ -41,6 +45,29 @@ pub fn obstacles(s: &Settings, port: u16, reach: Reach, needed: &Needed) -> Vec<
     let mut all = Vec::new();
     let mut add = |seen, help: String| all.push(Obstacle { seen, help });
 
+    if reach == Reach::Friends {
+        add(
+            "\"Could not reach your friend\"",
+            "They try once more. If it stays, their network or yours does not let the two PCs talk to each other \
+             directly. Another connection on their side often helps, such as Wi-Fi instead of mobile data; a VPN \
+             such as Radmin VPN always does."
+                .into(),
+        );
+        add(
+            "The server is \"Offline\" in their list of friends",
+            "They compare the friend code with the one on the Friends page. Then stop the server and press \"Go \
+             public\" again. Their BOIII has to be version 3.1 or newer: it updates itself when it starts."
+                .into(),
+        );
+    }
+    if reach == Reach::Friends {
+        add(
+            "Only the leader of a party gets in",
+            "Everybody joins alone: each of them adds the server's friend code and joins the server itself, not a \
+             friend who plays on it."
+                .into(),
+        );
+    }
     add("\"No response\"", no_response(port, reach));
     add("\"Missing DLC map\" or \"Missing workshop/map dependencies\"", missing(needed));
     add(
@@ -77,12 +104,17 @@ fn no_response(port: u16, reach: Reach) -> String {
     match reach {
         Reach::Nowhere => "The server is not running. Start it, and they try again.".into(),
         Reach::Home => "Only your home network and a VPN reach this server now. For friends anywhere else, use \
-                        \"Go public\" and send them the new invite."
+                        \"Go public\" and send them the new invite. If somebody in your home network gets this, the \
+                        Windows Firewall may keep them out: press \"Check network\" on the Friends page."
             .into(),
         Reach::Internet => "Send them the invite again: your internet address changes now and then. Somebody in \
                             your own home uses the address of this PC in your network instead, because many \
                             routers do not lead back to your own public address. If neither helps, let \"Check \
                             network\" on the Friends page look for the reason."
+            .into(),
+        Reach::Friends => "The way in with \"connect\" and an address is closed in your network. They join in the \
+                           game under Social > Friends, after they have added the server's friend code in \
+                           BOIII's launcher."
             .into(),
         Reach::Tunnel => format!(
             "Look whether the tunnel's program runs on this PC and leads to 127.0.0.1, UDP port {port}. Then \
@@ -159,15 +191,21 @@ mod tests {
     #[test]
     fn no_answer_is_explained_by_where_the_server_can_be_reached() {
         let mut s = Settings::default();
-        assert_eq!(Reach::of(&s, false, true), Reach::Nowhere);
-        assert_eq!(Reach::of(&s, true, false), Reach::Home);
-        assert_eq!(Reach::of(&s, true, true), Reach::Internet);
+        let open = Some("1.2.3.4:27017");
+        assert_eq!(Reach::of(&s, false, open), Reach::Nowhere);
+        assert_eq!(Reach::of(&s, true, None), Reach::Home);
+        assert_eq!(Reach::of(&s, true, open), Reach::Internet);
+        assert_eq!(Reach::of(&s, true, Some("123456789012")), Reach::Friends);
+        assert!(help(&s, Reach::Friends, "No response").unwrap().contains("Social > Friends"));
+        assert!(help(&s, Reach::Friends, "Could not reach").is_some());
+        assert!(help(&s, Reach::Internet, "Could not reach").is_none());
         assert!(help(&s, Reach::Nowhere, "No response").unwrap().contains("not running"));
         assert!(help(&s, Reach::Home, "No response").unwrap().contains("Go public"));
+        assert!(help(&s, Reach::Home, "No response").unwrap().contains("Windows Firewall"));
         assert!(help(&s, Reach::Internet, "No response").unwrap().contains("invite again"));
         s.playit_address = "name.joinmc.link:12345".into();
         s.use_playit = true;
-        assert_eq!(Reach::of(&s, true, true), Reach::Tunnel, "the invite has the address of the tunnel");
+        assert_eq!(Reach::of(&s, true, open), Reach::Tunnel, "the invite has the address of the tunnel");
         assert!(help(&s, Reach::Tunnel, "No response").unwrap().contains("UDP port 27017"));
     }
 

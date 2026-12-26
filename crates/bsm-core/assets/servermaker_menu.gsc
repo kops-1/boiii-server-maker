@@ -13,7 +13,8 @@
 //   bsm_scoreboard    1 = write each finished game to the game log for the scoreboard
 //   bsm_autosave      1 = autosave to the slot "auto" at the start of a round
 //   bsm_autosave_every  autosave every this many rounds (1 = every round)
-//   bsm_autoload      slot to continue from when the game starts; empty = none
+//   bsm_autoload      slot to continue from when the game starts; empty = none.
+//                     This script empties it once it is used
 //   bsm_save_announce 1 = tell everyone when the game is saved (loads are always announced)
 //   bsm_save_menu_only  1 = only the players on bsm_menu_players may save or load from chat
 //   bsm_chat_saves    1 = players type !save 1 / !load 1 (1, 2 or 3) in the chat
@@ -60,6 +61,9 @@ autoexec function main()
     SetDvar("bsm_loaded", "1");
 
     level.bsm_menu = GetDvarInt("bsm_menu") != 0;
+    // Who was let in or shut out during this game, by lower-case name, so that
+    // leaving and joining again does not undo it.
+    level.bsm_rights = [];
     level.bsm_god_all = GetDvarInt("bsm_god") != 0;
     level.bsm_ammo_all = GetDvarInt("bsm_ammo") != 0;
     level.bsm_instakill = GetDvarInt("bsm_instakill") != 0;
@@ -68,6 +72,7 @@ autoexec function main()
     level.bsm_freeze = false;
     level.bsm_zspeed = 0;
     level.bsm_gravity = false;
+    bsm_normal_gravity();
     level.bsm_freeze_players = false;
     level.bsm_lines = 10;
     level.bsm_time = 0;
@@ -98,6 +103,19 @@ autoexec function main()
     if (GetDvarString("bsm_autoload") != "")
     {
         level thread bsm_autoload(GetDvarString("bsm_autoload"));
+    }
+}
+
+// Undoes "Low gravity". Dvars outlive the map, so the next one would begin with
+// it. The value from before is kept in a dvar too: a map or the host's own
+// config may have another one than the game.
+bsm_normal_gravity()
+{
+    before = GetDvarString("bsm_gravity_before");
+    if (before != "")
+    {
+        SetDvar("bg_gravity", before);
+        SetDvar("bsm_gravity_before", "");
     }
 }
 
@@ -244,10 +262,16 @@ bsm_player()
 
     self thread bsm_keep_applied();
     self bsm_start_options();
+    self.bsm_ready_for_save = true;
     // A loaded save may hold this player's points, weapons and perks.
     self thread bsm_apply_pending();
 
-    if (level.bsm_menu && self bsm_allowed())
+    may = level.bsm_rights[ToLower(self.name)];
+    if (!isdefined(may))
+    {
+        may = self bsm_allowed();
+    }
+    if (level.bsm_menu && may)
     {
         self bsm_let_in();
     }
@@ -637,6 +661,9 @@ bsm_hud_text(x, y, scale)
     elem.sort = 20;
     elem.foreground = true;
     elem.hidewheninmenu = true;
+    // The screen has 31 places for elements like these and 31 for the others,
+    // which the on-screen info and the game use. The menu needs 18.
+    elem.archived = false;
     elem.color = (1, 1, 1);
     return elem;
 }
@@ -653,6 +680,7 @@ bsm_hud_box(x, y, width, height, color, alpha, sort)
     box.sort = sort;
     box.foreground = false;
     box.hidewheninmenu = true;
+    box.archived = false;
     box.color = color;
     box.alpha = alpha;
     box SetShader("white", width, height);
@@ -1072,7 +1100,7 @@ bsm_build(menu_id)
             self bsm_add("Pack-a-Punch their weapons", "t_pap", 0);
             self bsm_add("Bring to me", "t_bring", 0);
             self bsm_add("Go to player", "t_goto", 0);
-            self bsm_add("May use this menu: " + bsm_on_off(self.bsm_target.bsm_may), "t_menu", 0, "Until the server starts again");
+            self bsm_add("May use this menu: " + bsm_on_off(self.bsm_target.bsm_may), "t_menu", 0, "Until the map changes or restarts");
             self bsm_add("Kick from server", "t_kick", 0);
             break;
 
@@ -1251,11 +1279,12 @@ bsm_run(action, arg)
             level.bsm_gravity = !level.bsm_gravity;
             if (level.bsm_gravity)
             {
+                SetDvar("bsm_gravity_before", GetDvarString("bg_gravity"));
                 SetDvar("bg_gravity", "300");
             }
             else
             {
-                SetDvar("bg_gravity", "800");
+                bsm_normal_gravity();
             }
             break;
         case "all_pap":
@@ -1400,7 +1429,9 @@ bsm_run(action, arg)
         case "t_menu":
             if (isdefined(self.bsm_target) && isdefined(self.bsm_target.bsm_started) && self.bsm_target != self)
             {
-                if (isdefined(self.bsm_target.bsm_may) && self.bsm_target.bsm_may)
+                may = !(isdefined(self.bsm_target.bsm_may) && self.bsm_target.bsm_may);
+                level.bsm_rights[ToLower(self.bsm_target.name)] = may;
+                if (!may)
                 {
                     self.bsm_target bsm_shut_out();
                 }
@@ -2272,16 +2303,46 @@ bsm_save_game(slot)
     data = data + "map;" + level.script + "\n";
     data = data + "round;" + level.round_number + "\n";
     data = data + "power;" + power + "\n";
+    count = 0;
     players = GetPlayers();
     foreach (player in players)
     {
-        data = data + player bsm_save_player_line() + "\n";
+        // Who has not got back what a save holds for them is written below.
+        if (!isdefined(bsm_waiting(player.name)))
+        {
+            data = data + player bsm_save_player_line() + "\n";
+            count++;
+        }
+    }
+    // Players of the loaded save who are still on their way, or have left. Not
+    // without end: a server that goes on from its autosave again and again
+    // would collect everybody who was ever here.
+    if (isdefined(level.bsm_pending))
+    {
+        foreach (p in level.bsm_pending)
+        {
+            if (!p.taken && count < 16)
+            {
+                data = data + bsm_player_line(p.score, p.perks, p.weapons, p.shown) + "\n";
+                count++;
+            }
+        }
     }
     ok = writefile(bsm_save_path(slot), data);
     return isdefined(ok) && ok;
 }
 
 bsm_save_player_line()
+{
+    return bsm_player_line(self.score, self bsm_held_perks(), self bsm_held_weapons(), self.name);
+}
+
+bsm_player_line(score, perks, weapons, name)
+{
+    return "player;" + score + ";" + perks + ";" + weapons + ";" + name;
+}
+
+bsm_held_perks()
 {
     perks = "";
     map_perks = bsm_map_perks();
@@ -2296,6 +2357,11 @@ bsm_save_player_line()
     {
         perks = "-";
     }
+    return perks;
+}
+
+bsm_held_weapons()
+{
     weapons = "";
     held = self GetWeaponsListPrimaries();
     foreach (weapon in held)
@@ -2310,7 +2376,7 @@ bsm_save_player_line()
     {
         weapons = "-";
     }
-    return "player;" + self.score + ";" + perks + ";" + weapons + ";" + self.name;
+    return weapons;
 }
 
 // Reads a save file. Returns undefined if the slot is empty or not a save.
@@ -2367,6 +2433,9 @@ bsm_read_save(slot)
                 name = name + ";" + f[i];
             }
             p.name = ToLower(name);
+            p.shown = name;
+            // True while a player has it.
+            p.taken = false;
             save.players[save.players.size] = p;
         }
     }
@@ -2415,7 +2484,11 @@ bsm_load_game(slot, who)
     foreach (player in players)
     {
         player.bsm_restored = undefined;
-        player thread bsm_apply_pending();
+        // The others get theirs when they come into the game.
+        if (isdefined(player.bsm_started))
+        {
+            player thread bsm_apply_pending();
+        }
     }
     if (save.power == 1 && !level flag::get("power_on"))
     {
@@ -2442,12 +2515,26 @@ bsm_load_game(slot, who)
 bsm_autoload(slot)
 {
     level endon("end_game");
-    while (GetPlayers().size == 0)
+    // A connection can sit at the loading screen for much longer than five seconds.
+    for (;;)
     {
-        wait 1;
+        foreach (player in GetPlayers())
+        {
+            if (isdefined(player.bsm_ready_for_save))
+            {
+                // Only this once. Dvars outlive the map: every later game on this server
+                // would jump back to the save. Before the load, so that one that fails (a
+                // save of another map) does not stay armed either.
+                SetDvar("bsm_autoload", "");
+                if (!bsm_load_game(slot, undefined))
+                {
+                    bsm_tell_all("Could not load saved game " + slot);
+                }
+                return;
+            }
+        }
+        wait 0.25;
     }
-    wait 5;
-    bsm_load_game(slot, undefined);
 }
 
 // Saves to the slot "auto" when a new round begins, every
@@ -2476,25 +2563,85 @@ bsm_autosave_watch()
     }
 }
 
+// What the loaded save holds for a player of this name, or undefined if there
+// is nothing or a player has it already.
+bsm_waiting(name)
+{
+    if (!isdefined(level.bsm_pending))
+    {
+        return undefined;
+    }
+    wanted = ToLower(name);
+    foreach (p in level.bsm_pending)
+    {
+        if (p.name == wanted && !p.taken)
+        {
+            return p;
+        }
+    }
+    return undefined;
+}
+
 bsm_apply_pending()
 {
     self endon("disconnect");
-    if (!isdefined(level.bsm_pending) || isdefined(self.bsm_restored))
+    // Not before the player is set up: bsm_player() asks again when it is.
+    if (!isdefined(self.bsm_ready_for_save))
     {
         return;
     }
-    me = ToLower(self.name);
-    foreach (p in level.bsm_pending)
+    // Dead players would lose it again at their next spawn, so they wait for it.
+    while (self.sessionstate != "playing")
     {
-        if (p.name != me)
+        self waittill("spawned_player");
+        wait 0.5;
+    }
+    if (isdefined(self.bsm_restored))
+    {
+        return;
+    }
+    p = bsm_waiting(self.name);
+    if (!isdefined(p))
+    {
+        return;
+    }
+    self.bsm_restored = true;
+    p.taken = true;
+    level thread bsm_when_gone(self, p);
+    self bsm_restore_player(p);
+    LogPrint("BSM_RESTORE;" + level.script + ";" + p.score + ";" + self.score + "\n");
+    self thread bsm_keep_state(p);
+    self iprintlnbold("Your saved points, weapons and perks are back");
+}
+
+// Who loses the connection gets back what they had when they left. What the
+// save said would let them give their points away, leave, and have them again.
+bsm_keep_state(p)
+{
+    self endon("disconnect");
+    // Another save may have been loaded.
+    self notify("bsm_keep_state");
+    self endon("bsm_keep_state");
+    for (ticks = 0; ; ticks++)
+    {
+        p.score = self.score;
+        if (ticks % 10 == 0)
         {
-            continue;
+            p.perks = self bsm_held_perks();
+            // Players who are down hold something else for the moment.
+            if (!isdefined(self.laststand) || !self.laststand)
+            {
+                p.weapons = self bsm_held_weapons();
+            }
         }
-        self.bsm_restored = true;
-        self bsm_restore_player(p);
-        self iprintlnbold("Your saved points, weapons and perks are back");
-        return;
+        wait 0.1;
     }
+}
+
+bsm_when_gone(player, p)
+{
+    player waittill("disconnect");
+    p.taken = false;
 }
 
 // "ar_standard_upgraded+extclip+fmj" back to a weapon, attachments included
@@ -2567,6 +2714,8 @@ bsm_restore_player(p)
     {
         return;
     }
+    // The rules script then hands out no weapon set at this spawn.
+    self.bsm_armed = GetTime();
     held = self GetWeaponsListPrimaries();
     foreach (h in held)
     {

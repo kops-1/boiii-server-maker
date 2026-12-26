@@ -21,7 +21,7 @@ const DOWNLOAD_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 pub const LOGIN_HELP: &str = "A black console window opens and asks for your Steam password. \
 Type it there and press Enter (nothing is shown while you type; this tool never sees it).\r\n\
 If your account uses the Steam mobile app (Steam Guard): open the app on your phone right away \
-and approve the sign-in. steamcmd only waits a short time. If it gives up, choose Retry; \
+and approve the sign-in. steamcmd only waits a short time. If it gives up, try again; \
 after one successful sign-in steamcmd remembers this PC and does not ask again.\r\n\
 If it asks for a Steam Guard code instead, type the code from the app or e-mail.\r\n\
 The download is about 5 GB. Close the console window when it says it is done.";

@@ -1,9 +1,32 @@
 use crate::error::{io_ctx, Result};
-use crate::fsutil;
+use crate::fsutil::{self, Damage};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Written into the file, so that a later version can tell how the values in
+/// it are meant. It is the one of the program that saved last.
+pub const FORMAT: u32 = 1;
+
+/// What the running server was started with, in the data folder.
+pub(crate) const STARTED_WITH: &str = "started-with.json";
+
+/// Values in the file that this version does not know. A later version has
+/// written them, and finds them again after this one has saved. Nothing here
+/// depends on them, so they never make two settings different.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Unknown(Map<String, Value>);
+
+impl PartialEq for Unknown {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Unknown {}
 
 /// The most maps in a rotation.
 pub const MAX_ROTATION: usize = 30;
@@ -14,6 +37,8 @@ pub const MAX_ROTATION: usize = 30;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    /// See [`FORMAT`].
+    pub format: u32,
     /// Black Ops III folder chosen by the user (None = find it through Steam).
     pub game_dir: Option<PathBuf>,
     /// Server folder chosen by the user (None = `<data>\server\UnrankedServer`).
@@ -61,6 +86,8 @@ pub struct Settings {
     pub port_forwarded: bool,
     /// Show the server in BOIII's server list while it is public.
     pub listed: bool,
+    /// Remember BSM's own confirmation for repeat public starts.
+    pub remember_public: bool,
     /// Write each finished game (round, kills, points per player) to the scoreboard.
     pub scoreboard: bool,
     /// Save the game to the slot "auto" at the start of every round.
@@ -152,6 +179,10 @@ pub struct Settings {
     pub script_mods: Vec<String>,
     /// The first steps on the Host page are not needed any more.
     pub guide_done: bool,
+    /// Show the full desktop navigation and advanced host controls.
+    pub show_all_tools: bool,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 /// What a preset remembers: the game to host, not the server's identity
@@ -186,6 +217,8 @@ pub struct Preset {
     pub hud_size: String,
     pub rules: crate::rules::Rules,
     pub script_mods: Vec<String>,
+    #[serde(flatten)]
+    pub unknown: Unknown,
 }
 
 impl Settings {
@@ -226,6 +259,7 @@ impl Settings {
             port_forwarded: d.port_forwarded,
             // The running server is told at once.
             listed: d.listed,
+            remember_public: d.remember_public,
             presets: d.presets,
             continue_save: d.continue_save,
             discord_webhook: d.discord_webhook,
@@ -237,10 +271,12 @@ impl Settings {
             announcements: d.announcements,
             announce_minutes: d.announce_minutes,
             guide_done: d.guide_done,
+            show_all_tools: d.show_all_tools,
             // Only this program reads these, when it stops the server or draws itself.
             stop_countdown: d.stop_countdown,
             save_on_stop: d.save_on_stop,
             language: d.language,
+            unknown: d.unknown,
             ..s
         }
     }
@@ -275,6 +311,7 @@ impl Settings {
             hud_size: self.hud_size.clone(),
             rules: self.rules.clone(),
             script_mods: self.script_mods.clone(),
+            unknown: Unknown::default(),
         }
     }
 
@@ -339,6 +376,7 @@ pub fn normalize_players(list: &str) -> String {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            format: FORMAT,
             game_dir: None,
             server_dir: None,
             port: 27017,
@@ -363,6 +401,7 @@ impl Default for Settings {
             rotation: Vec::new(),
             port_forwarded: false,
             listed: true,
+            remember_public: true,
             scoreboard: true,
             autosave: false,
             continue_save: String::new(),
@@ -404,6 +443,8 @@ impl Default for Settings {
             rules: crate::rules::Rules::default(),
             script_mods: Vec::new(),
             guide_done: false,
+            show_all_tools: false,
+            unknown: Unknown::default(),
         }
     }
 }
@@ -413,14 +454,21 @@ impl Settings {
         data_dir.join("settings.json")
     }
 
-    /// Missing file gives defaults. An unreadable file is kept as
-    /// `settings.json.corrupt` and replaced by defaults so the tool still starts.
-    pub fn load(data_dir: &Path) -> Settings {
-        let mut settings: Settings = fsutil::load_json(&Self::file(data_dir));
-        settings.sanitize();
-        settings
+    /// The settings, and what of the file could not be used. A missing file
+    /// gives the defaults. An error: the file is there and cannot be read
+    /// now. Then nothing may be saved, and no server started.
+    pub fn read(data_dir: &Path) -> Result<(Settings, Option<Damage>)> {
+        OnDisk::read(data_dir).map(|disk| (disk.settings(), disk.damage))
     }
 
+    /// For somebody who only looks: a file that cannot be read now gives the
+    /// defaults too. Never save them, and never start a server with them.
+    pub fn load(data_dir: &Path) -> Settings {
+        Self::read(data_dir).map(|(settings, _)| settings).unwrap_or_default()
+    }
+
+    /// Writes all of the settings, whatever is in the file. To save what
+    /// somebody changed, there is [`Self::save_changes`].
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         io_ctx(fs::create_dir_all(data_dir), "create", data_dir)?;
         let path = Self::file(data_dir);
@@ -428,7 +476,37 @@ impl Settings {
         fsutil::write_whole(&path, &text)
     }
 
+    /// Saves what was changed here since `saved`. What another program of this
+    /// app has changed in the file meanwhile stays (see [`merged`]). Returns
+    /// the settings with both. Writes only if the file is not like that yet.
+    pub fn save_changes(&self, saved: &Settings, data_dir: &Path) -> Result<Settings> {
+        let _turn = fsutil::turn_to_change();
+        let disk = OnDisk::read(data_dir)?;
+        let all = merged(self, saved, &disk);
+        let clean = all.sanitized();
+        if disk.damage.is_some() || disk.values != values_of(&clean) {
+            clean.save(data_dir)?;
+        }
+        Ok(all)
+    }
+
+    /// Changes single values in the file. `known`: what counts where the file
+    /// is damaged.
+    pub fn change(known: &Settings, data_dir: &Path, change: impl FnOnce(&mut Settings)) -> Result<()> {
+        let _turn = fsutil::turn_to_change();
+        let mut settings = OnDisk::read(data_dir)?.over(known);
+        change(&mut settings);
+        settings.save(data_dir)
+    }
+
+    pub fn sanitized(&self) -> Settings {
+        let mut clean = self.clone();
+        clean.sanitize();
+        clean
+    }
+
     pub fn sanitize(&mut self) {
+        self.format = FORMAT;
         if self.port < 1024 {
             self.port = 27017;
         }
@@ -583,9 +661,168 @@ impl Settings {
     }
 }
 
+fn values_of(settings: &Settings) -> Map<String, Value> {
+    match serde_json::to_value(settings) {
+        Ok(Value::Object(all)) => all,
+        _ => Map::new(),
+    }
+}
+
+/// The settings file as it is, value by value.
+#[derive(Debug, Clone, Default)]
+pub struct OnDisk {
+    /// Only what can be used. Empty without a file.
+    values: Map<String, Value>,
+    pub damage: Option<Damage>,
+}
+
+impl OnDisk {
+    /// An error: the file is there and cannot be read now.
+    pub fn read(data_dir: &Path) -> Result<OnDisk> {
+        let fits = |value: Value| value.is_object() && serde_json::from_value::<Settings>(value).is_ok();
+        Ok(match fsutil::read_json(&Settings::file(data_dir), &fits)? {
+            Some((Value::Object(values), damage)) => OnDisk { values, damage },
+            Some((_, damage)) => OnDisk { damage, ..OnDisk::default() },
+            None => OnDisk::default(),
+        })
+    }
+
+    /// The file as it is after these were saved.
+    pub fn with(settings: &Settings) -> OnDisk {
+        OnDisk { values: values_of(&settings.sanitized()), damage: None }
+    }
+
+    /// With the defaults for all that is not in the file.
+    pub fn settings(&self) -> Settings {
+        let settings: Settings =
+            serde_json::from_value(Value::Object(self.values.clone())).unwrap_or_default();
+        // Whoever comes from a version without the simple view knows all the pages.
+        let from_before = !self.values.is_empty() && !self.values.contains_key("show_all_tools");
+        Settings { show_all_tools: settings.show_all_tools || from_before, ..settings }.sanitized()
+    }
+
+    /// With what is `known` for all that is not in the file, or damaged there.
+    fn over(&self, known: &Settings) -> Settings {
+        let mut all = values_of(known);
+        for (name, value) in &self.values {
+            match (all.get_mut(name), value) {
+                // One by one: an older version does not write all of them.
+                (Some(Value::Object(rules)), Value::Object(there)) if name == "rules" => {
+                    rules.extend(there.clone());
+                }
+                _ if self.damage.as_ref().is_some_and(|damage| damage.is_in(name)) => {}
+                _ => drop(all.insert(name.clone(), value.clone())),
+            }
+        }
+        serde_json::from_value(Value::Object(all)).unwrap_or_else(|_| known.clone()).sanitized()
+    }
+}
+
+/// What a window shows after a look at the file: what somebody else changed
+/// there is taken over, and what the user has changed and not saved yet stays.
+///
+/// `shown`: in the window now. `saved`: the same when it was last in line with
+/// the file. The file never holds that word for word, because half a name that
+/// is being typed is put in order before it is saved. So a value has changed
+/// there only if it is not what saving `saved` had written.
+pub fn merged(shown: &Settings, saved: &Settings, disk: &OnDisk) -> Settings {
+    let written = saved.sanitized();
+    let there = values_of(&disk.over(&written));
+    let (shown_all, saved, written) = (values_of(shown), values_of(saved), values_of(&written));
+    let mut all = shown_all.clone();
+    for name in there.keys() {
+        let of = |all: &Map<String, Value>| all.get(name).cloned();
+        let [shown, saved, written, there] = [of(&shown_all), of(&saved), of(&written), of(&there)];
+        let value = match (shown, saved, written, there) {
+            (
+                Some(Value::Object(mut shown)),
+                Some(Value::Object(saved)),
+                Some(Value::Object(written)),
+                Some(Value::Object(there)),
+            ) if matches!(name.as_str(), "rules" | "presets") => {
+                let names: BTreeSet<&String> = written.keys().chain(there.keys()).collect();
+                for name in names {
+                    let one = newer(shown.get(name), saved.get(name), written.get(name), there.get(name));
+                    match one.cloned() {
+                        Some(value) => drop(shown.insert(name.clone(), value)),
+                        None => drop(shown.remove(name)),
+                    }
+                }
+                Some(Value::Object(shown))
+            }
+            (shown, saved, written, there) => {
+                newer(shown.as_ref(), saved.as_ref(), written.as_ref(), there.as_ref()).cloned()
+            }
+        };
+        if let Some(value) = value {
+            all.insert(name.clone(), value);
+        }
+    }
+    // A rotation decides about the map: one choice, and not half of each.
+    let maps = ["map", "rotation"];
+    if maps.iter().any(|name| shown_all.get(*name) != saved.get(*name)) {
+        for name in maps {
+            all.extend(shown_all.get(name).map(|value| (name.to_string(), value.clone())));
+        }
+    }
+    serde_json::from_value(Value::Object(all)).unwrap_or_else(|_| shown.clone())
+}
+
+/// One value for [`merged`].
+fn newer<'a>(
+    shown: Option<&'a Value>,
+    saved: Option<&Value>,
+    written: Option<&Value>,
+    there: Option<&'a Value>,
+) -> Option<&'a Value> {
+    if there == written || shown != saved {
+        shown
+    } else {
+        there
+    }
+}
+
+/// For whoever looks at the settings again and again. While the file cannot
+/// be read, or is damaged, it goes on with what it knows: a server that is
+/// started again must not come back without its password.
+#[derive(Debug, Default)]
+pub struct Follower {
+    known: Option<Settings>,
+}
+
+impl Follower {
+    /// An error: the file could not be read yet, not even once.
+    pub fn look(&mut self, data_dir: &Path) -> Result<Settings> {
+        self.take(OnDisk::read(data_dir), data_dir)
+    }
+
+    /// The same with a file that was read already.
+    pub fn take(&mut self, disk: Result<OnDisk>, data_dir: &Path) -> Result<Settings> {
+        let settings = match (disk, &self.known) {
+            (Ok(disk), Some(known)) => disk.over(known),
+            (Ok(disk), None) if disk.damage.is_some() => {
+                disk.over(&fsutil::load_json(&data_dir.join(STARTED_WITH)))
+            }
+            (Ok(disk), None) => disk.settings(),
+            (Err(_), Some(known)) => known.clone(),
+            (Err(e), None) => return Err(e),
+        };
+        self.known = Some(settings.clone());
+        Ok(settings)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_preferences_do_not_require_a_server_restart() {
+        let simple = Settings::default();
+        let expanded = Settings { show_all_tools: true, ..simple.clone() };
+        assert_eq!(simple.at_start(), expanded.at_start());
+        assert!(!serde_json::from_str::<Settings>("{}").unwrap().show_all_tools);
+    }
 
     #[test]
     fn roundtrip_and_defaults() {
@@ -610,6 +847,215 @@ mod tests {
         fs::write(Settings::file(dir.path()), r#"{"port": 80, "max_players": 99, "map": ""}"#).unwrap();
         let s = Settings::load(dir.path());
         assert_eq!((s.port, s.max_players, s.map.as_str()), (27017, 4, "zm_zod"));
+    }
+
+    fn write(dir: &Path, text: &str) {
+        fs::write(Settings::file(dir), text).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = Settings { password: "hunter22".into(), port: 27030, ..Default::default() };
+        mine.save(dir.path()).unwrap();
+        let mut follower = Follower::default();
+        let held = fsutil::open_alone(&Settings::file(dir.path())).unwrap();
+        assert!(Settings::read(dir.path()).is_err());
+        assert!(follower.look(dir.path()).is_err(), "nothing is known yet");
+        let defaults = Settings::default();
+        assert!(Settings { port: 1500, ..defaults.clone() }.save_changes(&defaults, dir.path()).is_err());
+        assert!(Settings::change(&defaults, dir.path(), |s| s.port = 1500).is_err());
+        drop(held);
+        assert_eq!(follower.look(dir.path()).unwrap(), mine);
+        let _held = fsutil::open_alone(&Settings::file(dir.path())).unwrap();
+        assert_eq!(follower.look(dir.path()).unwrap(), mine, "what is known still counts");
+    }
+
+    #[test]
+    fn one_wrong_value_does_not_reset_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"{"port": 70000, "password": "hunter22", "rotation": ["zm_zod", 5, "zm_town"],
+            "rules": {"counter": true, "start_round": 999}, "messages_minutes": null,
+            "presets": {"Good": {"map": "zm_town"}, "Odd": {"map": "zm_zod", "menu": "?"}, "Bad": 1}}"#;
+        write(dir.path(), text);
+        let (s, damage) = Settings::read(dir.path()).unwrap();
+        assert_eq!((s.port, s.password.as_str(), s.messages_minutes), (27017, "hunter22", 5));
+        assert_eq!(s.rotation, ["zm_zod", "zm_town"]);
+        assert!(s.rules.counter && s.rules.start_round == 0);
+        assert_eq!((s.presets.len(), s.presets["Odd"].map.as_str()), (2, "zm_zod"));
+        let told = damage.unwrap().explain();
+        for lost in
+            ["port", "rotation.2", "rules.start_round", "messages_minutes", "presets.Odd.menu", "presets.Bad"]
+        {
+            assert!(told.contains(lost), "{lost} is missing in: {told}");
+        }
+        let kept = dir.path().join("settings.json.corrupt");
+        assert!(told.contains(&kept.display().to_string()));
+        s.save(dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(kept).unwrap(), text);
+        assert_eq!(Settings::read(dir.path()).unwrap(), (s, None));
+    }
+
+    #[test]
+    fn a_damaged_file_does_not_take_the_password_from_a_running_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = Settings { password: "hunter22".into(), ..Default::default() };
+        mine.save(dir.path()).unwrap();
+        let mut follower = Follower::default();
+        follower.look(dir.path()).unwrap();
+        for damaged in ["", "{ not json", r#"{"password": 5, "port": 27031}"#] {
+            write(dir.path(), damaged);
+            assert_eq!(follower.look(dir.path()).unwrap().password, "hunter22", "{damaged}");
+        }
+        assert_eq!(follower.look(dir.path()).unwrap().port, 27031, "the good values count");
+        // Somebody who comes later knows it from the start of the server.
+        assert_eq!(Follower::default().look(dir.path()).unwrap().password, "");
+        fs::write(dir.path().join(STARTED_WITH), serde_json::to_string(&mine.at_start()).unwrap()).unwrap();
+        assert_eq!(Follower::default().look(dir.path()).unwrap().password, "hunter22");
+    }
+
+    #[test]
+    fn what_a_later_version_wrote_is_still_there_after_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            r#"{"format": 7, "port": 27030, "voice": {"on": true}, "rules": {"dogs": 3},
+                "presets": {"P": {"map": "zm_zod", "fog": "red"}}}"#,
+        );
+        let mut s = Settings::load(dir.path());
+        assert!(!s.rules.any(), "nothing that this version could do");
+        assert!(s.rules.set("dogs", "4").is_err());
+        s.menu = true;
+        s.save(dir.path()).unwrap();
+        let text = fs::read_to_string(Settings::file(dir.path())).unwrap();
+        let back: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((&back["voice"]["on"], &back["rules"]["dogs"]), (&true.into(), &3.into()));
+        assert_eq!((&back["presets"]["P"]["fog"], &back["format"]), (&"red".into(), &FORMAT.into()));
+        // They change nothing for a running server, and are not in its note.
+        let bare = Settings { unknown: Unknown::default(), ..s.clone() };
+        assert_eq!(s.at_start(), bare.at_start());
+        assert!(serde_json::to_value(s.at_start()).unwrap().get("voice").is_none());
+    }
+
+    #[test]
+    fn a_file_of_version_0_51_0_is_read_completely() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = include_str!("../tests/settings-0.51.0.json");
+        write(dir.path(), old);
+        let (s, damage) = Settings::read(dir.path()).unwrap();
+        assert_eq!(damage, None);
+        let (now, old) = (values_of(&s), serde_json::from_str::<Map<String, Value>>(old).unwrap());
+        for (name, value) in old.iter().filter(|(name, _)| *name != "presets") {
+            assert_eq!(now.get(name), Some(value), "{name}");
+        }
+        assert_eq!(s.presets["Town with cheats"].start_points, 5000);
+        assert!(s.listed && s.look_for_updates, "what is new has its default");
+    }
+
+    /// What `merged` makes of a file with this in it.
+    fn after(shown: &Settings, saved: &Settings, disk: &Settings) -> Settings {
+        merged(shown, saved, &OnDisk::with(disk))
+    }
+
+    #[test]
+    fn a_window_takes_over_what_changed_on_disk_and_keeps_what_the_user_typed() {
+        let saved = Settings { server_name: "Mine".into(), ..Default::default() };
+        let mut disk = saved.clone();
+        disk.rules.counter = true;
+        disk.script_mods = vec!["heads".into()];
+        disk.port = 27031;
+        disk.server_name = "From elsewhere".into();
+        // Nothing unsaved: all of it.
+        assert_eq!(after(&saved, &saved, &disk), disk);
+        // The user is typing a name and has changed another rule.
+        let mut shown = Settings { server_name: "Mine and ".into(), ..saved.clone() };
+        shown.rules.welcome = "Hello ".into();
+        let now = after(&shown, &saved, &disk);
+        assert_eq!((now.server_name.as_str(), now.port), ("Mine and ", 27031));
+        assert_eq!((now.rules.welcome.as_str(), now.rules.counter), ("Hello ", true));
+        assert_eq!(now.script_mods, ["heads"]);
+        // Nothing changed on disk: the user's changes stay as they are.
+        assert_eq!(after(&shown, &saved, &saved), shown);
+    }
+
+    #[test]
+    fn what_was_put_in_order_for_the_file_does_not_come_back_while_the_user_types() {
+        let typed = Settings {
+            menu_players: "Ali, ".into(),
+            welcome_text: "Hi ".into(),
+            playit_address: "abc.play".into(),
+            use_playit: true,
+            messages: vec!["one".into(), "".into()],
+            server_name: "".into(),
+            ..Default::default()
+        };
+        let disk = typed.sanitized();
+        assert_ne!(disk, typed);
+        // Saved like that, and saved before the last key.
+        assert_eq!(after(&typed, &typed, &disk), typed);
+        let more = Settings { menu_players: "Ali, B".into(), ..typed.clone() };
+        assert_eq!(after(&more, &typed, &disk), more);
+        // Something else changed there: still nothing of it comes back.
+        let other = Settings { port: 27050, ..disk };
+        assert_eq!(after(&more, &typed, &other), Settings { port: 27050, ..more });
+    }
+
+    #[test]
+    fn the_map_that_was_just_picked_wins_over_a_rotation_from_elsewhere() {
+        let saved = Settings::default();
+        let disk = Settings { rotation: vec!["zm_town".into(), "zm_zod".into()], ..saved.clone() };
+        let shown = Settings { map: "zm_factory".into(), ..saved.clone() };
+        let now = after(&shown, &saved, &disk).sanitized();
+        assert_eq!((now.map.as_str(), now.rotation.len()), ("zm_factory", 0));
+        let now = after(&saved, &saved, &disk).sanitized();
+        assert_eq!((now.map.as_str(), now.rotation.len()), ("zm_town", 2));
+    }
+
+    #[test]
+    fn presets_from_two_places_come_together() {
+        let mut saved = Settings::default();
+        for name in ["old", "gone here", "gone there"] {
+            saved.save_preset(name);
+        }
+        let (mut shown, mut disk) = (saved.clone(), saved.clone());
+        shown.presets.remove("gone here");
+        shown.save_preset("new here");
+        disk.presets.remove("gone there");
+        disk.save_preset("new there");
+        let now = after(&shown, &saved, &disk);
+        assert_eq!(now.presets.keys().collect::<Vec<_>>(), ["new here", "new there", "old"]);
+    }
+
+    #[test]
+    fn a_damaged_or_missing_file_takes_nothing_from_a_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mine = Settings { password: "hunter22".into(), ..Default::default() };
+        mine.save_preset("P");
+        let shown = Settings { port: 27040, ..mine.clone() };
+        for text in ["", "{", r#"{"password": 1, "presets": {"P": {"map": 2}}}"#, "{}"] {
+            write(dir.path(), text);
+            assert_eq!(shown.save_changes(&mine, dir.path()).unwrap(), shown, "{text}");
+            assert_eq!(Settings::read(dir.path()).unwrap(), (shown.clone(), None));
+        }
+        fs::remove_file(Settings::file(dir.path())).unwrap();
+        assert_eq!(shown.save_changes(&mine, dir.path()).unwrap(), shown);
+        assert_eq!(Settings::load(dir.path()), shown);
+    }
+
+    #[test]
+    fn saving_a_change_keeps_what_another_program_has_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = Settings::default();
+        before.save(dir.path()).unwrap();
+        Settings::change(&before, dir.path(), |s| s.rules.counter = true).unwrap();
+        let all = Settings { port: 27040, ..before.clone() }.save_changes(&before, dir.path()).unwrap();
+        assert!(all.rules.counter && all.port == 27040);
+        assert_eq!(Settings::load(dir.path()), all);
+        // Nothing to save: the file is not touched.
+        let time = |dir: &Path| fs::metadata(Settings::file(dir)).unwrap().modified().unwrap();
+        let written = time(dir.path());
+        all.save_changes(&all, dir.path()).unwrap();
+        assert_eq!(time(dir.path()), written);
     }
 
     #[test]

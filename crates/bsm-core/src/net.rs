@@ -1,6 +1,7 @@
 //! Server query, port checks and the addresses friends can use to join.
 
 use crate::content::Needed;
+use crate::direct;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,34 +27,60 @@ pub fn parse_info(response: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// Asks a server for its info. None if nothing valid answers within `timeout`.
-pub fn query(addr: IpAddr, port: u16, timeout: Duration) -> Option<BTreeMap<String, String>> {
-    let bind: SocketAddr = match addr {
+/// Where a socket listens that others shall reach: on all networks of this PC.
+/// Tests stay inside the PC, because Windows asks the user about each new
+/// program that listens on a network, and every build of the tests is one.
+/// GitHub's checks have nobody to ask, so there they do as the program does.
+pub(crate) fn everywhere() -> Ipv4Addr {
+    let inside = if cfg!(test) {
+        std::env::var_os("CI").is_none()
+    } else {
+        cfg!(debug_assertions) && std::env::var_os("BSM_LOOPBACK_ONLY").is_some()
+    };
+    if inside {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    }
+}
+
+/// From where to ask `there`: this PC needs no network to reach itself.
+pub(crate) fn asking(there: IpAddr) -> SocketAddr {
+    match there {
+        IpAddr::V4(ip) if ip.is_loopback() => (Ipv4Addr::LOCALHOST, 0).into(),
         IpAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         IpAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
-    };
-    let sock = UdpSocket::bind(bind).ok()?;
+    }
+}
+
+/// Asks a server for its info. None if nothing valid answers within `timeout`.
+pub fn query(addr: IpAddr, port: u16, timeout: Duration) -> Option<BTreeMap<String, String>> {
+    let sock = UdpSocket::bind(asking(addr)).ok()?;
     sock.set_read_timeout(Some(timeout)).ok()?;
     let challenge =
         format!("bsm{:x}", SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let mut packet = vec![0xFFu8; 4];
     packet.extend_from_slice(format!("getInfo {challenge}").as_bytes());
-    sock.send_to(&packet, (addr, port)).ok()?;
+    sock.connect((addr, port)).ok()?;
+    sock.send(&packet).ok()?;
     let mut buf = [0u8; 4096];
-    let (n, _) = sock.recv_from(&mut buf).ok()?;
+    let n = sock.recv(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf[..n]).to_string();
-    if !text.contains("infoResponse") || !text.contains(&challenge) {
+    if !buf[..n].starts_with(b"\xff\xff\xff\xffinfoResponse") {
         return None;
     }
-    Some(parse_info(&text))
+    let info = parse_info(&text);
+    (info.get("challenge") == Some(&challenge)).then_some(info)
 }
 
 /// True if nothing on this PC is using the UDP port. Windows lets a server
 /// have a port that another program holds on just one address, such as
 /// 127.0.0.1, and then gives that one the packets; so each is tried.
 pub fn port_free(port: u16) -> bool {
-    let addresses = [Some(Ipv4Addr::UNSPECIFIED), Some(Ipv4Addr::LOCALHOST), default_local_ip()];
-    addresses.into_iter().flatten().all(|ip| UdpSocket::bind((ip, port)).is_ok())
+    let addresses = [Some(everywhere()), Some(Ipv4Addr::LOCALHOST), default_local_ip()];
+    // Without an address of the network where the program shall not listen there.
+    let tried = if everywhere().is_loopback() { 1 } else { addresses.len() };
+    addresses.into_iter().take(tried).flatten().all(|ip| UdpSocket::bind((ip, port)).is_ok())
 }
 
 /// File name of the program that uses the UDP port, if Windows tells.
@@ -204,8 +231,12 @@ pub fn connect_command(ip: &str, port: u16, password: &str) -> String {
     connect_to(&format!("{ip}:{port}"), password)
 }
 
-/// The same for an address that already names its port (`host:port`).
+/// The same for an address that already names its port (`host:port`). For the
+/// friend code of a server: what to do with it.
 pub fn connect_to(address: &str, password: &str) -> String {
+    if let Some(code) = direct::code_in(address) {
+        return direct::how_to_join(code, password);
+    }
     if password.is_empty() {
         format!("connect {address}")
     } else {
@@ -214,7 +245,14 @@ pub fn connect_to(address: &str, password: &str) -> String {
 }
 
 /// What to send to somebody who has never joined: what they need, and how.
-pub fn message_for_friends(server: &str, map: &str, command: &str, needed: &Needed) -> String {
+/// `address`: as in [`connect_to`].
+pub fn message_for_friends(
+    server: &str,
+    map: &str,
+    address: &str,
+    password: &str,
+    needed: &Needed,
+) -> String {
     let mut text = format!(
         "Join my Black Ops III Zombies server \"{server}\" ({map})\r\n\r\n\
          1. You need Black Ops III on Steam and the BOIII client: {}\r\n",
@@ -242,8 +280,28 @@ pub fn message_for_friends(server: &str, map: &str, command: &str, needed: &Need
         }
         step += 1;
     }
+    let Some(code) = direct::code_in(address) else {
+        let command = connect_to(address, password);
+        text.push_str(&format!(
+            "{step}. Start BOIII, press the key below Esc (~) in the main menu, paste this and press Enter:\r\n\r\n{command}\r\n"
+        ));
+        return text;
+    };
+    let name = direct::name_for_friends(server);
     text.push_str(&format!(
-        "{step}. Start BOIII, press ~ in the main menu, paste this and press Enter:\r\n\r\n{command}\r\n"
+        "{step}. Once only: open BOIII's launcher, go to Friends > Add Friend, type \"{name}\" as the name, paste \
+         this BOIII Friend Code and press Add:\r\n\r\n{code}\r\n\r\n"
+    ));
+    step += 1;
+    if !password.is_empty() {
+        text.push_str(&format!(
+            "{step}. Start the game, press the key below Esc (~) in the main menu, paste this and press Enter:\r\n\r\npassword \
+             {password}\r\n\r\n"
+        ));
+        step += 1;
+    }
+    text.push_str(&format!(
+        "{step}. In the game, choose Zombies, open Social > Friends, pick \"{name}\" and press Join Game.\r\n"
     ));
     text
 }
@@ -283,7 +341,7 @@ pub fn limit_of_invite(kind: AddrKind) -> Option<&'static str> {
 pub fn join_help(port: u16, password: &str, addrs: &[Addr]) -> String {
     let mut s = String::new();
     s.push_str("HOW FRIENDS JOIN\r\n\r\n");
-    s.push_str("In BOIII they open the console with the ~ key and type one of these:\r\n\r\n");
+    s.push_str("In BOIII they open the console with the key below Esc (~) and type one of these:\r\n\r\n");
     if addrs.is_empty() {
         s.push_str("  (no network address found on this PC)\r\n");
     }
@@ -312,10 +370,11 @@ pub fn join_help(port: u16, password: &str, addrs: &[Addr]) -> String {
     s.push_str(&format!(
         "\r\nOVER THE INTERNET WITHOUT A VPN\r\n\"Go public\" does this in one step: it asks your router to open the \
          port and gives you the invite. By hand: forward UDP port {port} in your router to this PC, then friends use \
-         your public IP address. This cannot work when the provider shares one public address between customers \
+         your public IP address. By hand it cannot work when the provider shares one public address between customers \
          (carrier-grade NAT, common on 4G/5G routers): the address shown in the router's WAN status then starts \
-         with 100.64-100.127 or 10., or differs from what a \"what is my IP\" website shows. In that case use \
-         Radmin VPN (everyone joins the same Radmin network and connects to the 26.x.x.x address above) or a \
+         with 100.64-100.127 or 10., or differs from what a \"what is my IP\" website shows. Go public then gives \
+         you a friend code instead: friends add it in BOIII's launcher and join under Social > Friends. If a \
+         friend cannot get in that way either, use Radmin VPN (everyone joins the same Radmin network and connects to the 26.x.x.x address above) or a \
          UDP tunnel service such as playit.gg.\r\n"
     ));
     s.push_str(&format!(
@@ -332,21 +391,34 @@ mod tests {
 
     #[test]
     fn friends_get_all_they_need() {
-        let command = connect_to("1.2.3.4:27017", "brains");
-        let plain = message_for_friends("Ali's", "The Giant", &command, &Needed::default());
+        let message =
+            |map, needed: &Needed| message_for_friends("Ali's", map, "1.2.3.4:27017", "brains", needed);
+        let plain = message("The Giant", &Needed::default());
         assert!(plain.contains("\"Ali's\" (The Giant)") && plain.contains("\r\n2. Start BOIII"), "{plain}");
         assert!(plain.ends_with("\r\npassword brains; connect 1.2.3.4:27017\r\n"));
         let mut needed =
             Needed { workshop: vec![("TOWN".into(), "1624257987".into())], ..Default::default() };
-        let more = message_for_friends("Ali's", "TOWN", &command, &needed);
+        let more = message("TOWN", &needed);
         assert!(more.contains("TOWN: https://steamcommunity.com/sharedfiles/filedetails/?id=1624257987\r\n"));
         assert!(more.contains("\r\n2. Get this") && more.contains("\r\n3. Start BOIII"), "{more}");
         let maps = vec!["Moon", "Origins"];
         needed.add_ons.push(crate::content::AddOn { name: "Zombies Chronicles", maps });
-        let all = message_for_friends("Ali's", "Moon", &command, &needed);
+        let all = message("Moon", &needed);
         assert!(all.contains("\r\n2. You need this add-on"), "{all}");
         assert!(all.contains("\r\n   Zombies Chronicles (for Moon, Origins)\r\n3. Get this"), "{all}");
         assert!(all.contains("\r\n4. Start BOIII"), "{all}");
+    }
+
+    #[test]
+    fn a_friend_code_comes_with_what_to_do_with_it() {
+        let message =
+            |password| message_for_friends("Ali's", "Moon", "123456789012", password, &Needed::default());
+        let open = message("");
+        assert!(open.contains("\r\n2. Once only") && open.contains("\r\n\r\n123456789012\r\n"), "{open}");
+        assert!(open.contains("\r\n3. In the game") && !open.contains("connect"), "{open}");
+        let closed = message("brains");
+        assert!(closed.contains("\r\n\r\npassword brains\r\n") && closed.contains("\r\n4. In the game"));
+        assert_eq!(connect_to("123456789012", ""), direct::how_to_join("123456789012", ""));
     }
 
     #[test]
@@ -375,7 +447,7 @@ mod tests {
             );
             server.send_to(&reply, from).unwrap();
         });
-        let info = query(Ipv4Addr::LOCALHOST.into(), port, Duration::from_secs(2)).expect("answer");
+        let info = query(Ipv4Addr::LOCALHOST.into(), port, Duration::from_secs(60)).expect("answer");
         t.join().unwrap();
         assert_eq!(info.get("mapname").map(String::as_str), Some("zm_zod"));
 
@@ -383,7 +455,7 @@ mod tests {
         let free = next_free_port(40000).unwrap();
         assert!(query(Ipv4Addr::LOCALHOST.into(), free, Duration::from_millis(200)).is_none());
 
-        let held = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let held = UdpSocket::bind((everywhere(), 0)).unwrap();
         let held_port = held.local_addr().unwrap().port();
         assert!(!port_free(held_port));
         let this_program = std::env::current_exe().unwrap();

@@ -337,7 +337,7 @@ fn processes(env: &Env) -> Vec<proc::ProcInfo> {
 }
 
 fn started_file(env: &Env) -> PathBuf {
-    env.data_dir.join("started-with.json")
+    env.data_dir.join(crate::settings::STARTED_WITH)
 }
 
 /// The settings the last start used, as far as a server reads them.
@@ -467,8 +467,13 @@ pub fn log_tail(path: &Path, lines: usize) -> String {
 /// just stopped.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// Longer than a start takes. After that the other one hangs: go on without it.
-const OTHERS_TURN: Duration = Duration::from_secs(60);
+/// Longer than a start takes, also while BOIII updates itself. After that the
+/// other one hangs: go on without it.
+pub(crate) const OTHERS_TURN: Duration = Duration::from_secs(UPDATE_TIME.as_secs() + 3 * 60);
+
+fn lock_file(env: &Env) -> PathBuf {
+    env.data_dir.join("server.lock")
+}
 
 pub(super) struct Turn {
     _file: Option<fs::File>,
@@ -479,7 +484,7 @@ pub(super) fn one_at_a_time(env: &Env) -> Turn {
     let here = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let deadline = Instant::now() + OTHERS_TURN;
     let file = loop {
-        match fsutil::open_alone(&env.data_dir.join("server.lock")) {
+        match fsutil::open_alone(&lock_file(env)) {
             Ok(file) => break Some(file),
             Err(e) if fsutil::in_use(&e) && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(200));
@@ -488,6 +493,32 @@ pub(super) fn one_at_a_time(env: &Env) -> Turn {
         }
     };
     Turn { _file: file, _here: here }
+}
+
+/// False as well while somebody starts or stops the server: a restart is a stop
+/// and a start, and can take minutes.
+pub(crate) fn is_stopped_on_purpose(env: &Env) -> bool {
+    // In this order: whoever is at it writes the note before it lets go.
+    let busy = fsutil::open_alone(&lock_file(env)).is_err_and(|e| fsutil::in_use(&e));
+    !busy && load_run(env).is_none()
+}
+
+/// An error if there is a server that players can be on. Waits for a start or
+/// stop that is under way.
+pub(crate) fn refuse_if_running(env: &Env) -> Result<()> {
+    let _one = one_at_a_time(env);
+    not_with(&status(env))
+}
+
+fn not_with(current: &Status) -> Result<()> {
+    // Without a map, nobody can be on it.
+    if current.state == State::Stopped || current.stopped_by.is_some() {
+        return Ok(());
+    }
+    Err(Error::Other(format!(
+        "The server is already running (process {}). Stop it first.",
+        current.pid.unwrap_or(0)
+    )))
 }
 
 /// Starts the server and returns once the process is up. The map then takes
@@ -605,12 +636,12 @@ fn restart_now(env: &Env, run: &RunInfo, again: bool, log: &dyn Fn(&str)) -> Res
 }
 
 /// How long a new server is watched before others look after it.
-const FIRST_SECONDS: Duration = Duration::from_secs(10);
+pub(super) const FIRST_SECONDS: Duration = Duration::from_secs(10);
 /// How long BOIII may take to fetch a new version of itself (8 MB).
-const UPDATE_TIME: Duration = Duration::from_secs(300);
+pub(super) const UPDATE_TIME: Duration = Duration::from_secs(300);
 
 /// How long a server that has just ended may keep its port.
-const LEAVING: Duration = Duration::from_secs(2);
+pub(super) const LEAVING: Duration = Duration::from_secs(2);
 
 /// Uses the next free port when another program (often the game) has the
 /// chosen one, and remembers it. What leads to one port only, a tunnel or a
@@ -639,22 +670,60 @@ pub(super) fn use_free_port(env: &Env, log: &dyn Fn(&str)) -> Result<Env> {
         .ok_or_else(|| Error::Other(format!("{taken}, and no other port is free.")))?;
     log(&format!("{taken}: the server uses {free} from now on. It is in the invite."));
     env.settings.port = free;
-    let mut saved = Settings::load(&env.data_dir);
-    saved.port = free;
-    saved.save(&env.data_dir)?;
+    Settings::change(&env.settings, &env.data_dir, |saved| saved.port = free)?;
     Ok(env)
+}
+
+/// The files of an official map can be in the game only: its add-on came after
+/// the last setup.
+pub(super) fn ensure_map_files(env: &Env, sel: &Selection, log: &dyn Fn(&str)) -> Result<()> {
+    let official = |map: &&content::Item| map.kind == content::Kind::OfficialMap;
+    let files = zombies_files(env);
+    let missing = |map: &content::Item| {
+        let its = |path: &Path| path.file_name().is_some_and(|n| n.to_string_lossy().contains(&map.name));
+        files.iter().any(|(_, to)| its(to) && !to.is_file()) || !map_file_of(env, map).is_file()
+    };
+    if !sel.all_maps().filter(official).any(missing) {
+        return Ok(());
+    }
+    log("Files of the map are not in the server folder yet: copying them from the game. This can take a few minutes.");
+    copy_zombies_files(env, SetupOptions::default(), log)?;
+    match sel.all_maps().filter(official).find(|map| missing(map)) {
+        Some(map) => Err(Error::Other(format!(
+            "Files of the map {} are missing in the server folder and could not be copied from the game. Let Steam \
+             verify the files of Black Ops III (Properties > Installed Files), then use \"Repair files\".",
+            map.title
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn map_file_of(env: &Env, map: &content::Item) -> PathBuf {
+    env.zone_dir().join(format!("{}.ff", map.name))
+}
+
+/// A new game writes over the autosave after a few rounds. The one of the game
+/// before stays in a slot of its own, unless this start goes on from one of them.
+pub(super) fn keep_the_autosave(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
+    if ["auto", saves::BEFORE].contains(&env.settings.continue_save.as_str()) && !menu_is_out(env) {
+        return Ok(());
+    }
+    if let Some(save) = saves::keep_auto(&env.server_dir)? {
+        log(&format!(
+            "The last autosave ({}, round {}) is kept in the slot \"{}\".",
+            save.map,
+            save.round,
+            saves::BEFORE
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn start_now(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
     let current = status(env);
-    if current.stopped_by.is_some() && current.state != State::Stopped {
-        // Nobody can be on it: a mistake in a script has ended the map.
+    not_with(&current)?;
+    if current.state != State::Stopped {
         stop_now(env, log)?;
-    } else if current.state != State::Stopped {
-        return Err(Error::Other(format!(
-            "The server is already running (process {}). Stop it first.",
-            current.pid.unwrap_or(0)
-        )));
     }
     end_broken_update(env, log);
     if client_is_gone(env) {
@@ -663,11 +732,13 @@ pub(super) fn start_now(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
     if !env.has_server_files() || !env.client_exe().is_file() {
         return Err(Error::Other("The server is not set up yet. Run Setup first.".into()));
     }
+    setup::ensure_playlist(env, log)?;
     note_client(env);
     let env = &use_free_port(env, log)?;
     // Map, mod and menu options may have changed since setup.
     ensure_map_sounds(env, log)?;
     let sel = prepare_content(env, log)?;
+    ensure_map_files(env, &sel, log)?;
     // A damaged map file makes the server sit at "loading" for ever; say so instead.
     let damaged = damaged_files(env, Some(&map_file(env, &sel)));
     if !damaged.is_empty() {
@@ -691,10 +762,12 @@ pub(super) fn start_now(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
     io_ctx(fs::create_dir_all(env.logs_dir()), "create", &env.logs_dir())?;
     // Room for the new log: the newest ones stay for looking back.
     prune_server_logs(&env.logs_dir(), KEEP_SERVER_LOGS - 1);
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let log_path = env.logs_dir().join(format!("server-{stamp}.log"));
+    let log_path = server_log::next(&env.logs_dir(), autopilot::now());
     let exe = env.client_exe();
 
+    if let Err(e) = keep_the_autosave(env, log) {
+        log(&format!("  note: the last autosave could not be kept: {e}"));
+    }
     put_big_logs_aside(env, BIG_LOG);
     remove_plugin_logs(&env.server_dir);
     // Games already in the log are over; only new ones change the rotation's map.
@@ -739,7 +812,7 @@ pub(super) fn start_now(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
             let error = error.map(|code| format!(" Windows error 0x{code:08X}.")).unwrap_or_default();
             let tail = log_tail(&log_path, 15);
             let why = game_error::find(&log_path, true).map(|e| format!(" {}", e.what)).unwrap_or_default();
-            return Err(Error::Other(format!(
+            return Err(Error::Exited(format!(
                 "boiii.exe exited right after starting.{why}{error}{}\r\nFull log: {}",
                 if tail.is_empty() { String::new() } else { format!("\r\nLast output:\r\n{tail}") },
                 log_path.display()
@@ -755,7 +828,7 @@ pub(super) fn start_now(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
     let pid = server.pid;
 
     let info = proc::info(pid)
-        .ok_or_else(|| Error::Other("The server process disappeared right after starting.".into()))?;
+        .ok_or_else(|| Error::Exited("The server process disappeared right after starting.".into()))?;
     let run = RunInfo {
         pid,
         created: info.created,
@@ -776,13 +849,17 @@ pub(super) fn start_now(env: &Env, log: &dyn Fn(&str)) -> Result<RunInfo> {
     if !env.settings.continue_save.is_empty() && menu_is_out(env) {
         log("The saved game is not loaded: that takes the mod menu's script, which is left out.");
     } else if !env.settings.continue_save.is_empty() {
-        log(&format!(
-            "Continuing from saved game slot {} once the first player is in.",
-            env.settings.continue_save
-        ));
-        let mut saved = Settings::load(&env.data_dir);
-        saved.continue_save.clear();
-        let _ = saved.save(&env.data_dir);
+        let slot = &env.settings.continue_save;
+        log(&match saves::list(&env.server_dir).iter().any(|save| save.slot == *slot) {
+            true => format!("Continuing from saved game slot {slot} once the first player is in."),
+            false => format!("There is no saved game in slot {slot}, so this is a new game."),
+        });
+        let noted = Settings::change(&env.settings, &env.data_dir, |saved| saved.continue_save.clear());
+        if let Err(e) = noted {
+            log(&format!(
+                "The next start would load this saved game again, because that could not be noted: {e}"
+            ));
+        }
     }
     Ok(run)
 }
@@ -833,6 +910,10 @@ pub fn wait_and_mend(env: &Env, timeout: Duration, log: &dyn Fn(&str)) -> Result
 pub fn restart(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
     let _one = one_at_a_time(env);
     let before = load_run(env);
+    // While the old one still runs, so that nobody waits for a long copy. What
+    // fails here is tried again, and told, by the start.
+    let sel = content::select_list(&env.content(), &env.settings.play_list(), &env.settings.mod_id);
+    let _ = sel.and_then(|sel| ensure_map_files(env, &sel, log));
     stop_now(env, log)?;
     let started = start_now(env, log);
     if let (Err(_), Some(before)) = (&started, &before) {

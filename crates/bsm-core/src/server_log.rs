@@ -92,6 +92,13 @@ pub fn all(logs_dir: &Path) -> Vec<(u64, PathBuf)> {
     logs
 }
 
+/// The log of a server that starts `now`. Its number is higher than all others,
+/// also when the clock was set back: the newest log is the one with the highest.
+pub(crate) fn next(logs_dir: &Path, now: u64) -> PathBuf {
+    let newest = all(logs_dir).last().map_or(0, |(started, _)| started.saturating_add(1));
+    logs_dir.join(format!("server-{}.log", now.max(newest)))
+}
+
 /// Reads along. It begins with the log before the newest one: after a crash
 /// and a restart, that is the one with the reason.
 #[derive(Debug, Default)]

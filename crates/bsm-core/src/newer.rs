@@ -137,7 +137,7 @@ impl Watch {
         let this = Some((run.pid, run.created));
         if self.run != this {
             let started_with = server::started_with(env).unwrap_or_else(|| env.settings.clone());
-            let content = Env::discover(env.settings.clone()).content();
+            let content = env.rediscover().content();
             let items = content.played_by(&started_with);
             let played = items.into_iter().map(|item| Played::new(&env.server_dir, item)).collect();
             *self = Watch { run: this, played, ..Watch::default() };

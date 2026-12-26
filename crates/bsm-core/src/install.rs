@@ -4,7 +4,7 @@
 use crate::error::{io_ctx, Error, Result};
 use crate::proc::{self, ProcInfo};
 use crate::signal::{self, Signal};
-use crate::{background, fsutil};
+use crate::{background, fsutil, paths, APP_NAME, APP_TITLE};
 use std::fs;
 use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +14,9 @@ use winreg::RegKey;
 /// The entry in Settings > Apps, in the user's part of the registry.
 pub const APPS_ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\BoiiiServerMaker";
 const LIST: &str = "install-manifest.txt";
+/// A copy of the setup program. It is not on the list, because it cannot
+/// delete itself like the others.
+pub const UNINSTALLER: &str = "uninstall.exe";
 /// The new files are unpacked here first, inside the program folder.
 const NEW: &str = "new-version.tmp";
 /// Windows cannot delete a program that runs, but it can rename it.
@@ -109,21 +112,86 @@ pub fn is_closing_windows() -> bool {
     signal::is_up(CLOSING)
 }
 
-/// Replaces the files in `dir` with those of the archive. If one of them
-/// cannot be replaced, all of the old ones are put back. Returns the files,
-/// relative to `dir`.
-pub fn replace_files<R: Read + Seek>(archive: R, dir: &Path) -> Result<Vec<PathBuf>> {
+/// Whether the program can be moved from one folder to the other. The error
+/// says why not: it would open with other settings there.
+pub fn can_move(old: &Path, new: &Path) -> Result<()> {
+    let (before, after) = (paths::data_dir_of(old), paths::data_dir_of(new));
+    if paths::norm(&before) == paths::norm(&after) {
+        return Ok(());
+    }
+    Err(Error::Other(if before.starts_with(old) {
+        format!(
+            "The copy in {} is portable: its settings and its server are in {}, and Setup does not move those. \
+             Nothing was changed.\r\n\r\nTo update it, choose the folder it is in. To move it, stop the server, close \
+             the program and move the whole folder yourself. Then run Setup again and choose the new place.",
+            old.display(),
+            before.display()
+        )
+    } else {
+        format!(
+            "In {} is a file portable.txt. The program would look for its settings in {} there, and not find \
+             yours. Nothing was changed.\r\n\r\nChoose another folder.",
+            new.display(),
+            after.display()
+        )
+    }))
+}
+
+/// Replaces the files in `dir` with those of the archive, and with them the
+/// uninstaller (a copy of `setup`) and the list. If one of them cannot be
+/// replaced, all of the old ones are put back. Returns the files of the
+/// archive, relative to `dir`.
+pub fn replace_files<R: Read + Seek>(archive: R, setup: &Path, dir: &Path) -> Result<Vec<PathBuf>> {
     io_ctx(fs::create_dir_all(dir), "create", dir)?;
     let new = dir.join(NEW);
     let _ = fs::remove_dir_all(&new);
     let files = fsutil::extract_zip(archive, &new).and_then(|files| {
-        files.iter().for_each(|f| fsutil::flush_to_disk(&new.join(f)));
-        swap(&files, &new, dir)?;
+        let before = Installed::load(dir);
+        let mut all = files.clone();
+        if !proc::same_file(setup, &dir.join(UNINSTALLER)) {
+            fsutil::copy_file(setup, &new.join(UNINSTALLER), &mut |_| {})?;
+            all.push(UNINSTALLER.into());
+        }
+        keep_out_of_others(&all, &new, dir, before.as_ref())?;
+        let shortcuts = before.unwrap_or_default().shortcuts;
+        Installed { files: files.clone(), shortcuts }.save(&new)?;
+        all.push(LIST.into());
+        all.iter().for_each(|f| fsutil::flush_to_disk(&new.join(f)));
+        swap(&all, &new, dir)?;
         Ok(files)
     });
     let _ = fs::remove_dir_all(&new);
     remove_replaced(dir, Duration::ZERO);
     files
+}
+
+/// What is replaced here is deleted, now or when the program is removed. So a
+/// file with one of our names that is not ours stops it, such as the user's
+/// own README.txt. The same content is ours: from a zip, or from an
+/// installation that was interrupted.
+fn keep_out_of_others(files: &[PathBuf], new: &Path, dir: &Path, before: Option<&Installed>) -> Result<()> {
+    let is_ours = |file: &PathBuf| {
+        let listed = |b: &Installed| {
+            file == Path::new(UNINSTALLER) || b.files.iter().any(|f| paths::norm(f) == paths::norm(file))
+        };
+        before.is_some_and(listed) || fsutil::files_equal(&new.join(file), &dir.join(file)).unwrap_or(false)
+    };
+    let there = |file: &&PathBuf| fs::symlink_metadata(dir.join(file)).is_ok();
+    let Some(file) = files.iter().filter(there).find(|file| !is_ours(file)) else { return Ok(()) };
+    let what_to_do = if before.is_some() {
+        "Move it somewhere else, or give it another name, and run Setup again.".to_string()
+    } else if dir.join("portable.txt").exists() {
+        "The folder has a portable copy. To update that one, unpack the new zip over it. To install the program, \
+         choose another folder."
+            .into()
+    } else {
+        format!("Choose a folder of its own, for example {}", dir.join(APP_NAME).display())
+    };
+    Err(Error::Other(format!(
+        "There is a file {} in {} already that Setup did not put there, and it would be replaced.\r\n\r\n{what_to_do}",
+        file.display(),
+        dir.display()
+    )))
 }
 
 fn swap(files: &[PathBuf], new: &Path, dir: &Path) -> Result<()> {
@@ -136,7 +204,10 @@ fn swap(files: &[PathBuf], new: &Path, dir: &Path) -> Result<()> {
         }
         let old = if target.exists() {
             let old = free_name(&target)?;
-            io_ctx(fsutil::replace(&target, &old), "replace", &target)?;
+            io_ctx(fsutil::replace(&target, &old), "replace", &target).map_err(|e| match e {
+                Error::Other(e) => Error::Other(format!("{e}\r\n\r\nClose {APP_TITLE} and try again.")),
+                e => e,
+            })?;
             Some(old)
         } else {
             None
@@ -209,6 +280,13 @@ mod tests {
         zip.finish().unwrap()
     }
 
+    /// A folder with a `setup.exe`.
+    fn setup_program() -> tempfile::TempDir {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("setup.exe"), "MZ setup").unwrap();
+        folder
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let entries = fs::read_dir(dir).unwrap().flatten();
         let mut names: Vec<String> = entries.map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -231,20 +309,28 @@ mod tests {
         fs::write(dir.join("readme.txt"), "old").unwrap();
         fs::write(dir.join("notes.old-version"), "the user's own").unwrap();
         let mut old = running(&dir.join("tool.exe"));
+        let link = PathBuf::from(r"C:\Users\me\Boiii.lnk");
         let installed =
-            Installed { files: vec!["tool.exe".into(), "readme.txt".into()], ..Default::default() };
+            Installed { files: vec!["tool.exe".into(), "readme.txt".into()], shortcuts: vec![link.clone()] };
+        installed.save(dir).unwrap();
+        fs::write(dir.join(UNINSTALLER), "old").unwrap();
+        let setup = setup_program();
         assert_eq!(installed.open_programs(dir)[0].pid, old.id());
 
         let new: [(&str, &[u8]); 3] = [("readme.txt", b"new"), ("tool.exe", b"MZ new"), ("more/x.txt", b"x")];
-        let files = replace_files(archive(&new), dir).unwrap();
+        let files = replace_files(archive(&new), &setup.path().join("setup.exe"), dir).unwrap();
         assert_eq!(files, [Path::new("readme.txt"), Path::new("tool.exe"), Path::new("more/x.txt")]);
         assert_eq!(fs::read(dir.join("tool.exe")).unwrap(), b"MZ new");
         assert_eq!(fs::read(dir.join("readme.txt")).unwrap(), b"new");
+        assert_eq!(fs::read(dir.join(UNINSTALLER)).unwrap(), b"MZ setup");
+        assert_eq!(Installed::load(dir), Some(Installed { files, shortcuts: vec![link] }));
         assert!(old.try_wait().unwrap().is_none(), "the old one still runs");
         // It has no window that could be closed.
         assert_eq!(close(&[proc::info(old.id()).unwrap()], dir, Duration::from_secs(5)).len(), 1);
-        let kept = ["more", "notes.old-version", "readme.txt", "tool.exe"];
-        assert_eq!(names(dir), [&kept[..], &["tool.exe.old-version1"]].concat());
+        let kept = [LIST, "more", "notes.old-version", "readme.txt", "tool.exe", UNINSTALLER];
+        let mut all = [&kept[..], &["tool.exe.old-version1"]].concat();
+        all.sort();
+        assert_eq!(names(dir), all);
 
         old.kill().unwrap();
         old.wait().unwrap();
@@ -258,21 +344,86 @@ mod tests {
         let dir = tmp.path();
         fs::write(dir.join("a.txt"), "old a").unwrap();
         fs::write(dir.join("c.txt"), "old c").unwrap();
+        fs::write(dir.join(UNINSTALLER), "old").unwrap();
+        let before = Installed { files: vec!["a.txt".into(), "c.txt".into()], ..Default::default() };
+        before.save(dir).unwrap();
+        let (setup, there) = (setup_program(), names(dir));
+        let setup = setup.path().join("setup.exe");
         // Another program has it open and lets nobody rename it.
         let held = fsutil::open_alone(&dir.join("c.txt")).unwrap();
         let new: [(&str, &[u8]); 3] = [("a.txt", b"new a"), ("b.txt", b"new b"), ("c.txt", b"new c")];
-        let error = replace_files(archive(&new), dir).unwrap_err().to_string();
+        let error = replace_files(archive(&new), &setup, dir).unwrap_err().to_string();
         assert!(error.contains("c.txt"), "{error}");
         let both = || vec![dir.join("c.txt"), dir.join("missing.txt")];
         assert_eq!(remove(both(), Duration::from_millis(150)), [dir.join("c.txt")]);
         drop(held);
-        assert_eq!(names(dir), ["a.txt", "c.txt"]);
+        let unchanged = || {
+            assert_eq!(names(dir), there);
+            assert_eq!(fs::read(dir.join(UNINSTALLER)).unwrap(), b"old");
+            assert_eq!(Installed::load(dir).as_ref(), Some(&before));
+        };
+        unchanged();
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"old a");
         assert_eq!(fs::read(dir.join("c.txt")).unwrap(), b"old c");
 
         // An installer that is broken changes nothing either.
-        assert!(replace_files(Cursor::new(b"no archive".to_vec()), dir).is_err());
+        assert!(replace_files(Cursor::new(b"no archive".to_vec()), &setup, dir).is_err());
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"old a");
+
+        // The uninstaller belongs to them: without it, none is replaced.
+        assert!(replace_files(archive(&new), &dir.join("no setup.exe"), dir).is_err());
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"old a");
+        unchanged();
+    }
+
+    #[test]
+    fn a_file_of_the_user_is_never_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup = setup_program();
+        let setup = setup.path().join("setup.exe");
+        let new: [(&str, &[u8]); 2] = [("README.txt", b"ours"), ("bsm.exe", b"MZ")];
+        let install = |dir: &Path| replace_files(archive(&new), &setup, dir);
+
+        for own in ["readme.txt", UNINSTALLER] {
+            let dir = tmp.path().join(own);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(own), "the user's own").unwrap();
+            let error = install(&dir).unwrap_err().to_string();
+            assert!(error.contains("for example") && error.contains(APP_NAME), "{error}");
+            assert_eq!(names(&dir), [own]);
+            assert_eq!(fs::read(dir.join(own)).unwrap(), b"the user's own");
+        }
+
+        // Other files do no harm, nor do ours without a list.
+        let dir = tmp.path().join("mixed");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "the user's own").unwrap();
+        fs::write(dir.join("README.txt"), "ours").unwrap();
+        install(&dir).unwrap();
+        fs::write(dir.join("README.txt"), "of an older version").unwrap();
+        install(&dir).unwrap();
+        assert_eq!(names(&dir), ["README.txt", "bsm.exe", LIST, "notes.txt", UNINSTALLER]);
+
+        // A new version has a file more, and the user has one of that name.
+        let more: [(&str, &[u8]); 2] = [("README.txt", b"newer"), ("notes.txt", b"ours")];
+        let error = replace_files(archive(&more), &setup, &dir).unwrap_err().to_string();
+        assert!(error.contains("notes.txt") && error.contains("another name"), "{error}");
+        assert_eq!(fs::read(dir.join("notes.txt")).unwrap(), b"the user's own");
+        assert_eq!(fs::read(dir.join("README.txt")).unwrap(), b"ours");
+    }
+
+    #[test]
+    fn a_copy_is_only_moved_where_it_finds_its_settings() {
+        if std::env::var_os("BSM_DATA_DIR").is_some() {
+            return; // then every copy has the same settings
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let (portable, plain) = (tmp.path().join("stick"), tmp.path().join("plain"));
+        fs::create_dir_all(&portable).unwrap();
+        fs::write(portable.join("portable.txt"), "").unwrap();
+        assert!(can_move(&plain, &tmp.path().join("other")).is_ok());
+        assert!(can_move(&portable, &plain).unwrap_err().to_string().contains("is portable"));
+        assert!(can_move(&plain, &portable).unwrap_err().to_string().contains("Choose another folder"));
     }
 
     #[test]

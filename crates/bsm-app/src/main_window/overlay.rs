@@ -1,12 +1,17 @@
 //! Things drawn on top of the page: the question/notice dialog, the toast,
 //! and the hint while files are dragged over the window.
 
-use crate::i18n::{shape, t, tl};
+use crate::i18n::{shape, tl};
 use crate::theme::{ACCENT_BUTTON, FIELD, GOOD, HIGHLIGHT, INK};
-use crate::widgets::{announced, big_button, paragraph, with_icon, MOUSE};
+use crate::widgets::{announced, big_button, icon_label, keyboard, paragraph, with_icon, MOUSE};
 use crate::{icons, App};
 use eframe::egui::{self, Color32, RichText, Rounding};
 use std::time::Duration;
+
+/// Room for a dialog's text: the buttons below it are always in the window.
+fn text_height(screen: f32) -> f32 {
+    (screen - 220.0).clamp(120.0, 380.0)
+}
 
 impl App {
     pub(crate) fn draw_overlays(&mut self, ctx: &egui::Context) {
@@ -36,26 +41,29 @@ impl App {
                 .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::same(20.0)))
                 .show(ctx, |ui| {
                     ui.set_max_width(520.0);
-                    ui.label(RichText::new(t(&d.title)).size(18.0).strong().color(Color32::WHITE));
+                    paragraph(ui, &d.title, 18.0, Color32::WHITE);
                     ui.add_space(4.0);
-                    let text = egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                    let text = egui::ScrollArea::vertical().max_height(text_height(screen.height()));
+                    // Dragging would make it a stop for the Tab key.
+                    let text = text.drag_to_scroll(false).show(ui, |ui| {
                         if shape::has_logical_arabic(&tl(&d.text)) {
                             paragraph(ui, &d.text, 14.5, INK);
                         } else {
-                            ui.add(egui::Label::new(RichText::new(&d.text).size(14.5)).wrap());
+                            ui.add(egui::Label::new(RichText::new(shape::visual(&d.text)).size(14.5)).wrap());
                         }
+                        keyboard(ui);
                     });
                     // The focus begins on the text: a screen reader reads it, and no
                     // key says yes by accident. Tab goes on to the buttons.
                     let readable = egui::Sense { click: false, drag: false, focusable: true };
                     let text = ui.interact(text.inner_rect, egui::Id::new("dialog-text"), readable);
-                    let words = format!("{}\n{}", d.title, d.text);
+                    let words = format!("{}\n{}", tl(&d.title), tl(&d.text));
                     text.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &words));
                     if ctx.memory(|m| m.focused().is_none()) {
                         text.request_focus();
                     }
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if big_button(ui, icons::DONE, d.yes, ACCENT_BUTTON, true).clicked() {
                             close = Some(Some(true));
                         }
@@ -96,7 +104,7 @@ impl App {
                             .show(ui, |ui| {
                                 if shape::has_logical_arabic(&tl(text)) {
                                     ui.set_max_width(420.0);
-                                    paragraph(ui, text, 14.0, Color32::WHITE);
+                                    announced(icon_label(ui, icons::INFO, text, 14.0, Color32::WHITE), text);
                                 } else {
                                     let label = with_icon(icons::INFO, text, 14.5, Color32::WHITE);
                                     announced(ui.label(label), text);

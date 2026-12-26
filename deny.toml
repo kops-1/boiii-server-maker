@@ -1,0 +1,50 @@
+# What the dependencies may be: no known security problem, and a licence that
+# allows shipping them. CI checks it (.github/workflows/dependencies.yml), or:
+#   cargo install --locked cargo-deny
+#   cargo deny check
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Each with the reason why it does no harm here. Take it out when the reason
+# has gone.
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is no longer maintained. It only writes code during the build, and comes through eframe 0.29 (wgpu)." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is no longer maintained. It comes through eframe 0.29, and only reads the fonts inside the program and those of Windows." },
+    # The zip crate. This project opens archives with ZipArchive, reads entry
+    # by entry, and writes the files itself (fsutil::extract_zip, script_mods,
+    # game_crash). It never calls the functions that these are about.
+    { id = "RUSTSEC-2026-0367", reason = "About Unix rights in ZipArchive::extract, which is not called." },
+    { id = "RUSTSEC-2026-0368", reason = "About symbolic links in ZipArchive::extract, which is not called." },
+    { id = "RUSTSEC-2026-0369", reason = "About ZipStreamReader::extract and ZipArchive::extract, which are not called." },
+    { id = "RUSTSEC-2026-0429", reason = "About symbolic links in ZipArchive::extract, which is not called." },
+    { id = "RUSTSEC-2026-0545", reason = "About encrypted archives. The feature for them is not switched on." },
+    { id = "RUSTSEC-2026-0548", reason = "About ZipStreamReader, which is not used." },
+]
+
+[licenses]
+# Before a new one goes in here: does it allow a closed copy next to it, and
+# does `cargo xtask licenses` bring its text along?
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",            # attohttpc: unmodified, and the notices say where its source is
+    "OFL-1.1",            # fonts of egui
+    "LicenseRef-UFL-1.0", # the Ubuntu font of egui
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow" # the project's own crates
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

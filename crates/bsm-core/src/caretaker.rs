@@ -7,6 +7,7 @@
 
 use crate::autopilot::{self, Autopilot, Seen, Step};
 use crate::discord::{Discord, Notice};
+use crate::error::Error;
 use crate::left_out::Part;
 use crate::newer::{self, Newer};
 use crate::public::{self, Opening};
@@ -14,7 +15,8 @@ use crate::rcon::{self, Player};
 use crate::renewal::Renewal;
 use crate::script_errors::{ScriptError, Watch};
 use crate::server::{self, Culprit, Env, How, RunInfo, State, Status};
-use crate::{content, crash, fsutil, net, proc};
+use crate::{content, crash, fsutil, net, proc, trial};
+use std::cell::RefCell;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,7 +27,7 @@ const INTERVAL: Duration = Duration::from_secs(2);
 /// Calls `look` every two seconds until it returns false. A mistake in this
 /// program is reported and does not end it: a public server is not left alone.
 pub fn keep_looking(log: impl Fn(&str), look: impl FnMut() -> bool) {
-    looking(INTERVAL, log, look);
+    looking(trial::time(INTERVAL), log, look);
 }
 
 fn looking(interval: Duration, log: impl Fn(&str), mut look: impl FnMut() -> bool) {
@@ -77,6 +79,7 @@ pub struct Caretaker {
     renewal: Renewal,
     /// The last try to change whether BOIII's server list is told.
     list_tried: Option<Instant>,
+    mobile_refresh: Option<Instant>,
     players: PlayerWatch,
     pilot: Autopilot,
     discord: Discord,
@@ -90,6 +93,18 @@ pub struct Caretaker {
     warned: Vec<(Part, Instant)>,
 }
 
+fn mobile_refresh_due(next: &mut Option<Instant>, enabled: bool, now: Instant) -> bool {
+    if !enabled {
+        *next = None;
+        return false;
+    }
+    let due = next.is_some_and(|at| now >= at);
+    if due || next.is_none() {
+        *next = Some(now + Duration::from_secs(60));
+    }
+    due
+}
+
 /// How long a part is remembered after that.
 const DAY: Duration = Duration::from_secs(24 * 3600);
 
@@ -98,6 +113,17 @@ impl Caretaker {
     /// the server runs.
     pub fn that_stays_up() -> Self {
         Caretaker { stays_up: true, ..Default::default() }
+    }
+
+    /// For the one that goes on when a window is closed: a server that is down
+    /// at that moment, and was not stopped on purpose, is started again.
+    pub fn that_goes_on() -> Self {
+        Caretaker { watchdog: Watchdog { restarting: true, ..Default::default() }, ..Default::default() }
+    }
+
+    /// The server could not be started again, and that is tried until it works.
+    pub fn is_retrying(&self) -> bool {
+        self.watchdog.failed > 0
     }
 
     /// Only one looks after a server, even with two windows open. When that
@@ -126,9 +152,12 @@ impl Caretaker {
         log: &dyn Fn(&str),
     ) -> Option<Players> {
         if !self.in_charge(&env.data_dir) {
-            return self.players.look(env, status, want_players, None);
+            return self.players.look(env, status, open, want_players, None);
         }
         let run = server::load_run(env);
+        if run.is_none() && !server::is_stopped_on_purpose(env) {
+            return None; // Somebody restarts it, or stops it and is not done.
+        }
         let awake = self.needs_the_pc_awake(env, status, open, run.as_ref());
         if awake != self.awake {
             proc::keep_awake(awake);
@@ -139,6 +168,19 @@ impl Caretaker {
         }
         self.keep_port_open(env, status, open, log);
         self.keep_the_list_right(env, status, log);
+        // The native five-minute heartbeat can outlive an idle mobile UDP
+        // mapping. Refresh only managed, explicitly listed discovery sessions.
+        let mobile = open.is_some_and(|o| o.discover && o.port == status.port)
+            && status.managed
+            && status.state == State::Running
+            && env.settings.listed
+            && env.settings.tunnel_address().is_none()
+            && !crate::router::is_trial();
+        if mobile_refresh_due(&mut self.mobile_refresh, mobile, Instant::now()) && public::is_announced(env) {
+            if let Err(why) = server::console(env).and_then(|c| c.send("heartbeat")) {
+                log(&format!("BOIII could not refresh its mobile listing ({why})."));
+            }
+        }
         self.look_for_script_errors(env, log);
         self.look_for_newer_versions(env, status, log);
         // A finished game moves a rotation with workshop maps on.
@@ -150,7 +192,7 @@ impl Caretaker {
             return None;
         }
         let shown = !env.settings.discord_webhook.is_empty();
-        let players = self.players.look(env, status, want_players || shown, Some(log));
+        let players = self.players.look(env, status, open, want_players || shown, Some(log));
         if let Some(Ok(players)) = &players {
             self.names = players.iter().map(|p| p.name.clone()).collect();
         }
@@ -158,7 +200,7 @@ impl Caretaker {
             let map = status.info.get("mapname").cloned().unwrap_or_default();
             if self.title.0 != map {
                 // Looks through all maps on the PC, so not each time.
-                let maps = Env::discover(env.settings.clone()).content().maps;
+                let maps = env.rediscover().content().maps;
                 let title = maps.into_iter().find(|m| m.name == map).map_or(map.clone(), |m| m.title);
                 self.title = (map, title);
             }
@@ -185,8 +227,9 @@ impl Caretaker {
             _ if given_up => false,
             // The next map loads, and says nothing about its players yet.
             State::Starting => expected || self.awake,
-            // It crashed, and is started again in a moment.
-            State::Stopped => self.awake && run.is_some(),
+            // It crashed, and is started again in a moment. If that does not
+            // work, only a server that others count on is worth the power.
+            State::Stopped => self.awake && run.is_some() && (expected || !self.watchdog.is_slow()),
         }
     }
 
@@ -220,7 +263,7 @@ impl Caretaker {
         self.list_tried = Some(now);
         if public::announce(env).is_ok() {
             log(if wanted {
-                "BOIII's server list shows the server in a moment."
+                "BOIII was asked to announce the server. Listing is still unverified."
             } else {
                 "BOIII's server list is not told about the server any more, and forgets it after a while."
             });
@@ -273,9 +316,13 @@ impl Caretaker {
                 } else {
                     "--- Daily restart: nobody is playing ---"
                 });
-                let done = server::restart(&Env::discover(env.settings.clone()), log);
-                if done.is_err() {
+                let env = env.rediscover();
+                let done = server::restart(&env, log);
+                if let Err(e) = &done {
                     self.watchdog.restart_failed(Instant::now());
+                    if never_ran(&env, e) {
+                        self.watchdog.start_failed(Instant::now());
+                    }
                 }
                 done
             }
@@ -312,30 +359,44 @@ impl Caretaker {
         match (self.watchdog.look(run.as_ref(), state, Instant::now()), &run) {
             (Care::Nothing, _) | (Care::Restart { .. }, None) => false,
             (Care::Restart { again, frozen }, Some(run)) => {
-                let env = Env::discover(env.settings.clone());
+                let env = env.rediscover();
+                // After a start that failed, the reason was told already.
+                let quiet = self.watchdog.failed > 0;
+                let held = RefCell::new(Vec::new());
+                let said = |line: &str| match quiet {
+                    true => held.borrow_mut().push(line.to_string()),
+                    false => log(line),
+                };
+                // In a rotation another map may start where this one cannot.
+                let again = again || (quiet && server::has_next_map(&env));
                 let culprit = status.stopped_by.as_ref();
-                if let Some(culprit) = culprit.filter(|c| c.how == How::Crash) {
+                if let Some(culprit) = culprit.filter(|c| c.how == How::Crash && !quiet) {
                     log(&culprit.explain());
                     if let Some(report) = &culprit.report {
                         log(&format!("BOIII's report about it: {}", report.display()));
                     }
                 }
                 // What only shows after a while gets a second chance.
-                if again || !self.watchdog.answered || self.was_warned(culprit) {
+                if !quiet && (again || !self.watchdog.answered || self.was_warned(culprit)) {
                     match server::restart_without_culprit(&env, status, log) {
                         Ok(false) => {}
                         Ok(true) => {
                             // One part less, so this is no try that failed.
                             self.watchdog.restarts.pop();
+                            self.watchdog.started();
                             return true;
                         }
                         Err(e) => {
                             log(&format!("ERROR: {e}"));
+                            if never_ran(&env, &e) {
+                                self.watchdog.restarts.pop();
+                                self.watchdog.start_failed(Instant::now());
+                            }
                             return true;
                         }
                     }
                 }
-                log(match culprit.map(|c| c.how) {
+                said(match culprit.map(|c| c.how) {
                     Some(How::Mistake) => {
                         "--- A mistake in a script ended the map: starting the server again ---"
                     }
@@ -345,7 +406,27 @@ impl Caretaker {
                     _ if frozen => "--- The server has not answered for minutes: starting it again ---",
                     _ => "--- The server stopped unexpectedly: starting it again ---",
                 });
-                match server::restart_crashed(&env, run, again, log) {
+                let started = server::restart_crashed(&env, run, again, &said);
+                if let Err(e) = &started {
+                    if never_ran(&env, e) {
+                        self.watchdog.restarts.pop();
+                        let was_slow = self.watchdog.is_slow();
+                        self.watchdog.start_failed(Instant::now());
+                        if !quiet {
+                            log(&format!("ERROR: {e}"));
+                        } else if self.watchdog.is_slow() && !was_slow {
+                            log(&format!(
+                                "ERROR: the server still does not start. It is tried again every {} minutes, until it \
+                                 runs or you stop it. {e}",
+                                Watchdog::SLOW.as_secs() / 60
+                            ));
+                        }
+                        return true;
+                    }
+                }
+                self.watchdog.started();
+                held.borrow().iter().for_each(|line| log(line));
+                match started {
                     // Only a word for the user: the server runs without it too.
                     Ok(true) => drop(server::note_mended(&env, run, frozen)),
                     Ok(false) => {}
@@ -360,14 +441,17 @@ impl Caretaker {
                     .as_ref()
                     .filter(|c| matches!(c.how, How::Mistake | How::GameError { files: true }));
                 if known.is_none() && run.is_some() {
-                    let env = Env::discover(env.settings.clone());
+                    let env = env.rediscover();
                     match server::restart_without_extras(&env, status, log) {
                         Ok(false) => server::extras_are_innocent(&env, log),
                         tried => {
+                            self.watchdog.last_try(Instant::now());
                             if let Err(e) = tried {
                                 log(&format!("ERROR: {e}"));
+                                if never_ran(&env, &e) {
+                                    self.watchdog.start_failed(Instant::now());
+                                }
                             }
-                            self.watchdog.last_try(Instant::now());
                             return true;
                         }
                     }
@@ -381,6 +465,11 @@ impl Caretaker {
                         "ERROR: a mistake in {} ends the map every time, so the server is not started again.",
                         culprit.whose()
                     ),
+                    None if status.state == State::Starting => {
+                        "ERROR: the server is there but does not answer, also after several starts, so it is not \
+                         started again. Try another map, or \"Repair files\"."
+                            .into()
+                    }
                     None => "ERROR: the server keeps crashing, so it is not started again.".into(),
                 });
                 if open.is_some() {
@@ -421,6 +510,12 @@ impl Caretaker {
     }
 }
 
+/// Whether a start failed before there was a server that could crash: the port
+/// is taken, the disk is full or gone. That can pass.
+fn never_ran(env: &Env, error: &Error) -> bool {
+    !matches!(error, Error::Exited(_)) && server::status(env).state == State::Stopped
+}
+
 pub fn count_players(status: &Status) -> u32 {
     let number = |key: &str| status.info.get(key).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
     number("clients").max(number("bots"))
@@ -449,7 +544,7 @@ fn notice(env: &Env, status: &Status, open: Option<&Opening>, names: &[String], 
 /// A rotation with workshop maps is switched by this program rather than the
 /// game (see [`server::tool_rotates`]): restart the server on the next map.
 fn next_map(env: &Env, log: &dyn Fn(&str)) {
-    let env = Env::discover(env.settings.clone());
+    let env = env.rediscover();
     let selection = content::select_list(&env.content(), &env.settings.play_list(), &env.settings.mod_id);
     let tool_rotates = selection.map(|s| server::tool_rotates(&s)).unwrap_or(false);
     if !tool_rotates || server::status(&env).state == State::Stopped {
@@ -476,6 +571,7 @@ impl PlayerWatch {
         &mut self,
         env: &Env,
         status: &Status,
+        open: Option<&Opening>,
         wanted: bool,
         keep_out: Option<&dyn Fn(&str)>,
     ) -> Option<Players> {
@@ -492,7 +588,14 @@ impl PlayerWatch {
         self.count = count;
         let console = server::console(env);
         let found = console.as_ref().map_err(|e| e.to_string());
-        let players = found.and_then(|c| c.players().map_err(|e| e.to_string()));
+        let host = open.and_then(|o| {
+            if o.discover {
+                crate::direct::public_ip(&env.data_dir)
+            } else {
+                o.address.parse::<std::net::SocketAddrV4>().ok().map(|a| *a.ip())
+            }
+        });
+        let players = found.and_then(|c| c.players_at(host).map_err(|e| e.to_string()));
         if let (Some(log), Ok(console), Ok(players)) = (keep_out, &console, &players) {
             for player in players.iter().filter(|p| banned.iter().any(|b| b.id == p.id)) {
                 match console.kick(player) {
@@ -521,7 +624,11 @@ struct Watchdog {
     /// How long the server has been there without answering.
     silent: Duration,
     last_look: Option<Instant>,
+    /// Forgotten after a while, but only once the server has answered again.
     restarts: Vec<Instant>,
+    /// Starts in a row that failed before there was a server, and the last one.
+    failed: usize,
+    failed_at: Option<Instant>,
     /// The server at which it gave up.
     given_up: Option<Id>,
 }
@@ -544,6 +651,8 @@ impl Watchdog {
     /// and the third. At least two: a stop on purpose is between the first and
     /// the second. More later on, so that whatever was in the way can pass.
     const LOOKS: [usize; 3] = [2, 5, 15];
+    /// Time between two tries, after as many starts have failed.
+    const SLOW: Duration = Duration::from_secs(10 * 60);
     const WITHIN: Duration = Duration::from_secs(15 * 60);
     /// Silence after which a server counts as frozen: when it has answered
     /// before (a map change takes a minute or so), and while it loads its
@@ -558,6 +667,23 @@ impl Watchdog {
     /// not start.
     fn restart_failed(&mut self, now: Instant) {
         *self = Watchdog { restarting: true, restarts: vec![now], ..Watchdog::default() };
+    }
+
+    /// A start failed without a server that crashed. There is no limit for
+    /// that: it is tried again, less and less often, until somebody stops it.
+    fn start_failed(&mut self, now: Instant) {
+        self.failed += 1;
+        self.failed_at = Some(now);
+    }
+
+    /// There was a server again, even if it is gone before the next look: from
+    /// here on it is crashes that count, and those end in giving up.
+    fn started(&mut self) {
+        (self.failed, self.failed_at) = (0, None);
+    }
+
+    fn is_slow(&self) -> bool {
+        self.failed >= Self::LOOKS.len()
     }
 
     /// Started in the last way that is left. If that crashes too, it is over.
@@ -589,31 +715,51 @@ impl Watchdog {
                 self.answered = state == State::Running;
                 self.silent = Duration::ZERO;
             }
+            if state == State::Running {
+                self.given_up = None;
+            } else if id.is_some() && id == self.given_up {
+                return Care::Nothing; // Still there without a map: that was the last word.
+            }
+            if id.is_none() {
+                self.restarts.clear(); // Stopped on purpose: all chances again.
+            }
             self.seen = id;
             self.restarting = false;
             self.looks_down = 0;
+            (self.failed, self.failed_at) = (0, None);
         } else if self.seen != id && !self.restarting {
-            return Care::Nothing;
+            if self.seen.is_none() {
+                return Care::Nothing;
+            }
+            // Another program put it in the place of the one seen here, and it
+            // was gone before the next look.
+            (self.seen, self.answered) = (id, false);
         }
-        self.restarts.retain(|t| now.saturating_duration_since(*t) < Self::WITHIN);
+        if self.answered {
+            self.restarts.retain(|t| now.saturating_duration_since(*t) < Self::WITHIN);
+        }
         let tried = self.restarts.len();
         let frozen = state == State::Starting;
         let needed = match (id, state) {
             (None, _) | (_, State::Running) => false,
             (_, State::Stopped) => {
                 self.looks_down += 1;
-                self.looks_down >= Self::LOOKS.get(tried).copied().unwrap_or(2)
+                let turn = if self.failed > 0 { self.failed } else { tried };
+                match self.failed_at.filter(|_| self.is_slow()) {
+                    Some(last) => now.saturating_duration_since(last) >= trial::time(Self::SLOW),
+                    None => self.looks_down >= Self::LOOKS.get(turn).copied().unwrap_or(2),
+                }
             }
             (_, State::Starting) => {
                 self.silent += since.min(Self::LONGEST_STEP);
-                self.silent >= if self.answered { Self::SILENT } else { Self::SILENT_AT_START }
+                self.silent >= trial::time(if self.answered { Self::SILENT } else { Self::SILENT_AT_START })
             }
         };
         if !needed {
             return Care::Nothing;
         }
         (self.looks_down, self.silent) = (0, Duration::ZERO);
-        if tried >= Self::LOOKS.len() {
+        if tried >= Self::LOOKS.len() && self.failed == 0 {
             *self = Watchdog { given_up: id, ..Watchdog::default() };
             return Care::GiveUp;
         }
@@ -626,7 +772,36 @@ impl Watchdog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_heartbeat_is_bounded_and_cancelled_when_unlisted() {
+        let mut next = None;
+        let now = Instant::now();
+        let mut tick = |sec, enabled| mobile_refresh_due(&mut next, enabled, now + Duration::from_secs(sec));
+        assert!(!tick(0, true));
+        assert!(!tick(59, true));
+        assert!(tick(60, true));
+        assert!(!tick(61, true));
+        assert!(!tick(120, false));
+        assert!(!tick(180, true));
+        assert!(tick(240, true));
+    }
     use crate::settings::Settings;
+
+    #[test]
+    fn a_server_from_elsewhere_that_crashes_at_once_is_started_again() {
+        let now = Instant::now();
+        let mut dog = Watchdog::default();
+        // Nobody looked while this one ran, as after the PC was started.
+        for _ in 0..5 {
+            assert_eq!(dog.look(Some(&run(1)), State::Stopped, now), Care::Nothing);
+        }
+        dog.look(Some(&run(1)), State::Running, now);
+        // Another program put 2 in its place, and 2 is gone already.
+        assert_eq!(dog.look(Some(&run(2)), State::Stopped, now), Care::Nothing);
+        let again = Care::Restart { again: false, frozen: false };
+        assert_eq!(dog.look(Some(&run(2)), State::Stopped, now), again);
+    }
 
     #[test]
     fn a_mistake_does_not_end_the_looking() {
@@ -664,7 +839,8 @@ mod tests {
             stopped_by: None,
             warnings: Vec::new(),
         };
-        let open = Opening { address: "203.0.113.7:27017".into(), port: 27017, mapping: None };
+        let open =
+            Opening { discover: false, address: "203.0.113.7:27017".into(), port: 27017, mapping: None };
         let run = run(1);
         let mut care = Caretaker::default();
         let look = |care: &mut Caretaker, env: &Env, state, players, open, run| {
@@ -679,6 +855,11 @@ mod tests {
         assert!(look(&mut care, &home, Stopped, 0, None, Some(&run)), "it crashed");
         assert!(!look(&mut care, &home, Stopped, 0, None, None), "stopped on purpose");
         assert!(!look(&mut care, &home, Stopped, 0, None, Some(&run)), "since the PC was switched off");
+        care.awake = true;
+        care.watchdog.failed = Watchdog::LOOKS.len();
+        assert!(look(&mut care, &tunnel, Stopped, 0, None, Some(&run)), "friends wait for it");
+        assert!(!look(&mut care, &home, Stopped, 0, None, Some(&run)), "it may never start");
+        care.watchdog.failed = 0;
 
         assert!(look(&mut care, &home, Running, 0, Some(&open), Some(&run)), "public");
         assert!(look(&mut care, &tunnel, Running, 0, None, Some(&run)));
@@ -726,6 +907,126 @@ mod tests {
         drop(first);
         assert!(second.in_charge(tmp.path()));
         assert!(!Caretaker::default().in_charge(&tmp.path().join("missing")));
+    }
+
+    /// Looks every few seconds; gives what is to be done, and after how long.
+    fn wait_for(dog: &mut Watchdog, pid: u32, state: State, now: &mut Instant) -> Option<(Care, Duration)> {
+        let start = *now;
+        while *now - start < Duration::from_secs(6 * 3600) {
+            *now += Duration::from_secs(2);
+            match dog.look(Some(&run(pid)), state, *now) {
+                Care::Nothing => {}
+                care => return Some((care, *now - start)),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_map_that_never_comes_up_is_given_up() {
+        let (mut dog, mut now) = (Watchdog::default(), Instant::now());
+        for (pid, again) in [(1, false), (2, true), (3, true)] {
+            let (care, _) = wait_for(&mut dog, pid, State::Starting, &mut now).unwrap();
+            assert_eq!(care, Care::Restart { again, frozen: true }, "server {pid}");
+        }
+        assert_eq!(wait_for(&mut dog, 4, State::Starting, &mut now).unwrap().0, Care::GiveUp);
+        assert_eq!(wait_for(&mut dog, 4, State::Starting, &mut now), None, "that was the last word");
+        // The map came up after all: looked after again.
+        dog.look(Some(&run(4)), State::Running, now);
+        let first = Care::Restart { again: false, frozen: true };
+        assert_eq!(wait_for(&mut dog, 4, State::Starting, &mut now).unwrap().0, first);
+        // Stopped on purpose: the next server has all chances.
+        dog.look(None, State::Stopped, now);
+        assert_eq!(wait_for(&mut dog, 5, State::Starting, &mut now).unwrap().0, first);
+    }
+
+    #[test]
+    fn a_start_that_fails_is_tried_for_as_long_as_it_takes() {
+        let (mut dog, mut now) = (Watchdog::default(), Instant::now());
+        dog.look(Some(&run(1)), State::Running, now);
+        let mut waits = Vec::new();
+        for _ in 0..20 {
+            let (care, after) = wait_for(&mut dog, 1, State::Stopped, &mut now).unwrap();
+            assert_eq!(care, Care::Restart { again: false, frozen: false });
+            waits.push(after);
+            // What the caller does then: this was no crash.
+            dog.restarts.pop();
+            dog.start_failed(now);
+        }
+        assert!(waits[..3].iter().all(|wait| *wait < Duration::from_secs(60)), "{waits:?}");
+        assert!(waits[3..].iter().all(|wait| *wait == Watchdog::SLOW), "{waits:?}");
+        // Somebody stops it: over.
+        let mut stopped = dog;
+        stopped.look(None, State::Stopped, now);
+        assert_eq!(wait_for(&mut stopped, 1, State::Stopped, &mut now), None);
+    }
+
+    /// Each of them is gone within seconds, so that no look ever sees it.
+    #[test]
+    fn crashes_right_after_a_start_that_failed_end_in_giving_up() {
+        for failures in [1, 3] {
+            let (mut dog, mut now) = (Watchdog::default(), Instant::now());
+            dog.look(Some(&run(1)), State::Running, now);
+            for _ in 0..failures {
+                wait_for(&mut dog, 1, State::Stopped, &mut now).unwrap();
+                dog.restarts.pop();
+                dog.start_failed(now);
+            }
+            let mut tries = 0;
+            while wait_for(&mut dog, 1, State::Stopped, &mut now).unwrap().0 != Care::GiveUp {
+                tries += 1;
+                assert!(tries < 10, "it goes on for ever");
+                dog.started();
+            }
+            assert_eq!(tries, 3);
+        }
+    }
+
+    #[test]
+    fn a_server_that_was_down_when_the_window_closed_is_started_again() {
+        let (mut dog, mut now) = (Caretaker::that_goes_on().watchdog, Instant::now());
+        assert!(wait_for(&mut dog, 1, State::Stopped, &mut now).is_some());
+        let mut dog = Caretaker::that_goes_on().watchdog;
+        dog.look(None, State::Stopped, now);
+        assert_eq!(wait_for(&mut dog, 1, State::Stopped, &mut now), None, "stopped on purpose before that");
+    }
+
+    #[test]
+    fn a_crash_after_starts_that_failed_still_counts() {
+        let (mut dog, mut now) = (Watchdog::default(), Instant::now());
+        dog.last_try(now);
+        dog.start_failed(now);
+        let (care, _) = wait_for(&mut dog, 1, State::Stopped, &mut now).unwrap();
+        assert!(matches!(care, Care::Restart { .. }), "{care:?}");
+        dog.look(Some(&run(2)), State::Starting, now);
+        assert_eq!(wait_for(&mut dog, 2, State::Stopped, &mut now).unwrap().0, Care::GiveUp);
+    }
+
+    #[test]
+    fn a_server_that_cannot_start_is_told_once_and_not_given_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Nothing is set up here, so no start can work.
+        let env = Env::new(Settings::default(), tmp.path().into(), Vec::new());
+        std::fs::write(env.run_file(), serde_json::to_string(&run(u32::MAX)).unwrap()).unwrap();
+        let status = server::status(&env);
+        assert_eq!(status.state, State::Stopped);
+        let note = server::load_run(&env).unwrap();
+        let mut care = Caretaker::default();
+        care.watchdog.look(Some(&note), State::Running, Instant::now());
+        let said = RefCell::new(Vec::new());
+        let log = |line: &str| said.borrow_mut().push(line.to_string());
+        let mut tries = 0;
+        for _ in 0..60 {
+            // The slow tries, without the wait.
+            care.watchdog.failed_at = care.watchdog.failed_at.and_then(|at| at.checked_sub(Watchdog::SLOW));
+            tries += u32::from(care.repair(&env, &status, None, Some(note.clone()), &log));
+        }
+        assert!(tries > 10, "{tries}");
+        let said = said.into_inner();
+        let errors: Vec<&String> = said.iter().filter(|line| line.starts_with("ERROR")).collect();
+        assert_eq!(errors.len(), 2, "{said:?}");
+        assert!(errors[1].contains("every 10 minutes") && said.len() == 3, "{said:?}");
+        assert!(care.watchdog.given_up.is_none());
     }
 
     #[test]

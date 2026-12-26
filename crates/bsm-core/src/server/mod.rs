@@ -21,7 +21,7 @@ use crate::rcon::Rcon;
 use crate::script_errors::{self, ScriptError};
 use crate::settings::Settings;
 use crate::steam::{self, SERVER_EXE, SERVER_SUBDIR};
-use crate::{antivirus, autopilot, boiii_files, net, proc, script_mods, server_log};
+use crate::{antivirus, autopilot, boiii_files, net, proc, saves, script_mods, server_log};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -30,7 +30,7 @@ use std::net::Ipv4Addr;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const CLIENT_EXE: &str = "boiii.exe";
 /// Config written by this tool. Overwritten on every setup/start.
@@ -71,10 +71,8 @@ pub const PLAYERS_MAPS_SCRIPT_REL: &str = r"boiii\custom_scripts\zm\servermaker_
 /// any other map BOIII could not load it.
 pub const PLAYERS_TEMPLE_SCRIPT: &str = include_str!("../../assets/servermaker_players_temple.gsc");
 pub const PLAYERS_TEMPLE_SCRIPT_REL: &str = r"boiii\custom_scripts\zm_temple\servermaker_players_temple.gsc";
-/// Community lobby script from the BOIII server configuration: it makes
-/// `sv_skip_lobby` load the map from `sv_maprotation`. Written only if the
-/// server folder has none.
-pub const LOBBY_SCRIPT: &str = include_str!("../../assets/server_lobby_selector.lua");
+/// A lobby script in the server's folder, which goes before the one that BOIII
+/// has in its data files. Versions before 1.0 put one there.
 pub const LOBBY_SCRIPT_REL: &str = r"boiii\lobby_scripts\server_lobby_selector\__init__.lua";
 
 pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;

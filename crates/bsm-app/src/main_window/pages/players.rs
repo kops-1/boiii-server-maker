@@ -1,7 +1,8 @@
 //! The Players card on the Host tab: who is in the game, removing somebody,
-//! and a message to everybody.
+//! and a message to all.
 
 use crate::actions::Action;
+use crate::i18n::{name, tl, tlf};
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, App};
@@ -21,11 +22,11 @@ const NOBODY_AT_HOME: &str =
 const MESSAGES: [&str; 3] =
     ["Server restarts in 5 minutes", "Last round, then we change the map", "Good game!"];
 
-fn shown_name(name: &str) -> &str {
-    if name.is_empty() {
-        "(no name)"
+fn shown_name(player: &str) -> String {
+    if player.is_empty() {
+        tl("(no name)")
     } else {
-        name
+        name(player)
     }
 }
 
@@ -61,17 +62,17 @@ impl App {
         if !self.players.is_empty() {
             egui::Grid::new("players").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
                 for player in &self.players {
-                    icon_label(ui, icons::PERSON, shown_name(&player.name), 15.0, INK);
+                    icon_label(ui, icons::PERSON, &shown_name(&player.name), 15.0, INK);
                     let (text, color) = connection(player);
                     chip(ui, icons::NETWORK, &text, color);
                     ui.horizontal(|ui| {
                         let name = shown_name(&player.name);
                         let kick = icon_button(ui, idle, icons::KICK, "Remove. They can join again.");
-                        if named(kick, &format!("Remove {name}. They can join again.")).clicked() {
+                        if named(kick, &tlf("Remove {}. They can join again.", &[&name])).clicked() {
                             actions.push(Action::Kick(player.clone()));
                         }
                         let ban = icon_button(ui, idle && !player.is_bot(), icons::BAN, BAN_HINT);
-                        if named(ban, &format!("Ban {name}. {BAN_HINT}")).clicked() {
+                        if named(ban, &tlf("Ban {}. {}", &[&name, BAN_HINT])).clicked() {
                             actions.push(Action::Ban(player.clone()));
                         }
                     });
@@ -87,10 +88,10 @@ impl App {
     fn message_row(&mut self, ui: &mut egui::Ui, idle: bool, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             let input = egui::TextEdit::singleline(&mut self.message)
-                .desired_width(420.0)
+                .desired_width((ui.available_width() - 130.0).min(420.0))
                 .char_limit(rcon::MAX_MESSAGE)
-                .hint_text(example("Message to everybody in the game"));
-            let input = named(ui.add(input), "Message to everybody in the game");
+                .hint_text(example("Message to all players, in the chat"));
+            let input = field(ui, true, input, "Message to all players, in the chat");
             let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let ready = idle && !rcon::clean_message(&self.message).is_empty();
             let send = button_if(ui, ready, icons::SEND, "Send").clicked();
@@ -98,7 +99,7 @@ impl App {
                 actions.push(Action::Say(std::mem::take(&mut self.message)));
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for message in MESSAGES {
                 let quick = egui::Button::new(RichText::new(message).size(13.0).color(MUTED)).small();
                 if add_button(ui, idle, quick).clicked() {
@@ -116,10 +117,11 @@ impl App {
         field_label(ui, "Banned");
         for banned in &self.banned {
             ui.horizontal(|ui| {
-                if ui.small_button("Allow again").clicked() {
+                let again = ui.small_button(line("Allow again"));
+                if named(again, "Allow again").clicked() {
                     actions.push(Action::Unban(banned.id.clone()));
                 }
-                ui.label(shown_name(&banned.name));
+                ui.label(line(&shown_name(&banned.name)));
             });
         }
     }

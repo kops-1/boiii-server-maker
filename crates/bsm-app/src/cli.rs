@@ -3,11 +3,12 @@
 use bsm_core::background;
 use bsm_core::caretaker::{self, Caretaker};
 use bsm_core::joining::{self, Reach};
+use bsm_core::public::Opening;
 use bsm_core::server::{self, Env, SetupOptions, State};
-use bsm_core::settings::Settings;
+use bsm_core::settings::{self, Settings};
 use bsm_core::{
-    crash, left_out, net, netcheck, newer, paths, public, rcon, rules, scores, script_mods, sent_invite,
-    server_log, steamcmd, update, Error,
+    crash, fsutil, left_out, net, netcheck, newer, paths, public, rcon, rules, scores, script_mods,
+    sent_invite, server_log, steamcmd, update, Error,
 };
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ Boiii Server Maker - command line
 
   bsm status                 Show what was found on this PC and whether the server runs
   bsm setup [options]        Prepare the server (files, BOIII client, Zombies files, config)
+  bsm resume [options]       Back up the newest playable save and start it locally
   bsm start [options]        Start the server (add --wait 180 to wait until it answers)
   bsm public [options]       Start the server and open it to the internet: firewall,
                              router port and the invite in one step. Asks first.
@@ -40,7 +42,7 @@ Boiii Server Maker - command line
   bsm say TEXT               Show a message to everybody in the game
   bsm maps                   List the maps this PC can host (official and workshop)
   bsm mods                   List the workshop mods found on this PC
-  bsm rules [NAME=VALUE ...] Show or change the house rules: weapon sets, mystery box,
+  bsm rules [NAME=VALUE ...] Show or change the game rules: weapon sets, mystery box,
                              chat commands and others, e.g. bsm rules weapon_set=smg
   bsm scripts                List the script mods. All that are on run together, and
                              players need no download
@@ -79,7 +81,8 @@ Options (saved for next time):
   --save-who all|menu  Who may save and load from the game chat: all players, or
                      only the names of --menu-players
   --chat-saves on|off  Players type !save 1 / !load 1 in the game chat
-  --continue SLOT    (start) Continue from saved game 1, 2, 3 or auto
+  --continue SLOT    (start) Continue from saved game 1, 2, 3, auto (the last autosave)
+                       or before (the autosave from before the last start)
   --fog-off on|off   Turn the fog off for every player (BOIII 3.1 or newer on the
                      server and on each player's PC)
   --map-look NAME    Colour grade where the map has it: bw, negative, flare,
@@ -105,9 +108,11 @@ Options (saved for next time):
                      (\"none\" = off)
   --messages-every N Minutes between two messages, 1-120
   --live on|off      Let this tool send commands to the running game (say, save,
-                     countdown); needed by bsm say and bsm save
+                     countdown); needed by bsm save
   --countdown N      Seconds of \"restarting in N\" before bsm stop, 0-120 (0 = none)
+                     (needs --live on)
   --save-on-stop on|off  Save the game (slot auto) before bsm stop
+                     (needs --live on)
   --menu on|off      In-game mod menu (hold AIM and press MELEE)
   --menu-players L   Names allowed to open the menu, comma separated; \"all\" = everyone
   --god on|off       God mode for every player
@@ -157,8 +162,8 @@ fn number(name: &str, v: &str, min: u32, max: u32) -> Result<u32, String> {
         .ok_or_else(|| format!("{name} must be a number from {min} to {max}"))
 }
 
-fn parse(settings: &mut Settings) -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+/// `it`: the words after the name of the program.
+fn parse(mut it: impl Iterator<Item = String>, settings: &mut Settings) -> Result<Args, String> {
     let command = it.next().unwrap_or_else(|| "help".into());
     let mut a = Args {
         command,
@@ -225,7 +230,7 @@ fn parse(settings: &mut Settings) -> Result<Args, String> {
             "--continue" => {
                 let v = value("--continue")?;
                 if !bsm_core::saves::valid_slot(&v) {
-                    return Err("--continue takes 1, 2, 3 or auto".into());
+                    return Err("--continue takes 1, 2, 3, auto or before".into());
                 }
                 settings.continue_save = v;
             }
@@ -429,7 +434,16 @@ fn print_status(env: &Env) -> State {
         println!("BOIII's report about it: {}", report.display());
     }
     if let Some(open) = public::current(env).filter(|_| st.state != State::Stopped) {
-        println!("Open to the internet at {}", open.address);
+        match open.friend_code() {
+            Some(code) if !bsm_core::direct::is_known(&env.data_dir) => {
+                println!("Friend code {code}: BOIII's master server does not know it yet, so friends cannot use it")
+            }
+            Some(code) if open.discover && env.settings.listed => {
+                println!("Public discovery requested. Backup friend code: {code}")
+            }
+            Some(code) => println!("Unlisted. Friend code: {code}"),
+            None => println!("Open to the internet at {}", open.address),
+        }
         if let Some(old) = sent_invite::outdated(env, Some(&open)) {
             println!("Note: the last invite had {old}. Send friends the new one: bsm join");
         }
@@ -518,15 +532,16 @@ fn go_public(env: &Env, yes: bool, change_firewall: bool) -> Result<i32, Error> 
 const NOTHING_TO_WATCH: &str = "The server is not running. Start it first: bsm start, or bsm public.";
 
 fn watch(data: &Path) -> Result<i32, Error> {
-    let load = || Env::new(Settings::load(data), data.to_path_buf(), Vec::new());
+    let mut settings = settings::Follower::default();
+    let mut load = || settings.look(data).map(|now| Env::new(now, data.to_path_buf(), Vec::new()));
     let mut care = Caretaker::that_stays_up();
-    if server::load_run(&load()).is_none() {
+    if server::load_run(&load()?).is_none() {
         return Err(Error::other(NOTHING_TO_WATCH));
     }
     if !care.in_charge(data) && background::relieve(data) {
         println!("Taking over from the background...");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !care.in_charge(data) && Instant::now() < deadline {
+        let deadline = Instant::now() + background::HAND_OVER;
+        while !care.in_charge(data) && background::is_on(data) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
@@ -537,11 +552,10 @@ fn watch(data: &Path) -> Result<i32, Error> {
     println!("Looking after the server. Ctrl+C ends this; the server keeps running.");
     let mut last = None;
     let mut game_log = scores::Follower::default();
-    // A restart from somewhere else is a stop, and a start a moment later.
-    let mut gone = 0;
+    let mut stopped = background::StoppedForGood::default();
     caretaker::keep_looking(log, || {
-        let env = load();
-        gone = if server::load_run(&env).is_some() { 0 } else { gone + 1 };
+        tell_of_damage(&log);
+        let Ok(env) = load() else { return true };
         let status = server::status(&env);
         if last != Some(status.state) {
             log(&status.summary());
@@ -551,7 +565,7 @@ fn watch(data: &Path) -> Result<i32, Error> {
         if env.settings.scoreboard {
             let _ = game_log.import(&env.server_dir, &env.data_dir);
         }
-        gone < 10
+        !stopped.look(&env)
     });
     println!("The server was stopped.");
     Ok(0)
@@ -562,16 +576,25 @@ fn watch(data: &Path) -> Result<i32, Error> {
 fn watch_unseen(data: &Path) -> Result<i32, Error> {
     let Some(duty) = background::on_duty(data) else { return Ok(1) };
     let note = |line: &str| background::note(data, line);
-    let mut care = Caretaker::default();
-    let (mut last, mut gone) = (None, 0);
+    let mut care = Caretaker::that_goes_on();
+    let (mut last, mut stopped) = (None, background::StoppedForGood::default());
     let mut game_log = scores::Follower::default();
+    let mut settings = settings::Follower::default();
+    let mut waits = false;
     caretaker::keep_looking(note, || {
         if duty.is_touched() {
             return false;
         }
-        let env = Env::new(Settings::load(data), data.to_path_buf(), Vec::new());
-        // A restart from somewhere else is a stop, and a start a moment later.
-        gone = if server::load_run(&env).is_some() { 0 } else { gone + 1 };
+        tell_of_damage(&note);
+        let env = match settings.look(data) {
+            Ok(now) => Env::new(now, data.to_path_buf(), Vec::new()),
+            Err(e) => {
+                if !std::mem::replace(&mut waits, true) {
+                    note(&format!("Waiting for the settings: {e}"));
+                }
+                return true;
+            }
+        };
         let status = server::status(&env);
         if last.replace(status.state).is_some_and(|last| last != status.state) {
             note(&status.summary());
@@ -580,7 +603,7 @@ fn watch_unseen(data: &Path) -> Result<i32, Error> {
         if env.settings.scoreboard && care.in_charge(data) {
             let _ = game_log.import(&env.server_dir, &env.data_dir);
         }
-        gone < 10
+        !stopped.look(&env)
     });
     Ok(0)
 }
@@ -608,27 +631,70 @@ fn server_output(logs: &Path, most: usize, follow: bool) -> std::io::Result<()> 
     }
 }
 
-fn message_for_friends(env: &Env, port: u16) -> String {
+/// `open`: the way in from the internet, while the server runs.
+fn message_for_friends(env: &Env, port: u16, open: Option<&Opening>) -> String {
     let s = &env.settings;
-    let open = public::current(env).map(|open| open.address);
+    let open = open.map(|open| open.address.clone());
     let own = net::preferred(&net::addresses()).map(|a| format!("{}:{port}", a.ip));
     let address = s.tunnel_address().map(str::to_string).or(open).or(own);
-    let command = net::connect_to(&address.unwrap_or_else(|| format!("127.0.0.1:{port}")), &s.password);
+    let address = address.unwrap_or_else(|| format!("127.0.0.1:{port}"));
     let content = env.content();
     let title = content.maps.iter().find(|m| m.name == s.map).map_or(s.map.clone(), |m| m.title.clone());
-    net::message_for_friends(&s.server_name, &title, &command, &content.needed_by_players(s))
+    net::message_for_friends(&s.server_name, &title, &address, &s.password, &content.needed_by_players(s))
 }
 
 fn names_of(choices: &[rules::Choice]) -> String {
     choices.iter().skip(1).map(|(id, ..)| *id).collect::<Vec<_>>().join(", ")
 }
 
+/// Files that turned out to be damaged since the last time.
+fn tell_of_damage(log: &dyn Fn(&str)) {
+    fsutil::damage_news().iter().for_each(|news| log(news));
+}
+
 fn run() -> Result<i32, Error> {
     let data = paths::data_dir();
-    let mut settings = Settings::load(&data);
-    let args = parse(&mut settings).map_err(Error::other)?;
+    let read = Settings::read(&data);
+    let mut settings = read.as_ref().map(|(settings, _)| settings.clone()).unwrap_or_default();
+    let args = parse(std::env::args().skip(1), &mut settings).map_err(Error::other)?;
+    let command = args.command.as_str();
+    // The part in the background waits for them itself.
+    let needs_settings =
+        !args.unseen && !matches!(command, "help" | "--help" | "-h" | "/?" | "version" | "--version" | "log");
+    let (before, damage) = match read {
+        Ok(read) => read,
+        Err(e) if needs_settings => {
+            return Err(Error::Other(format!("Your settings could not be read, so nothing was done. {e}")))
+        }
+        Err(_) => Default::default(),
+    };
+    let damage_found = damage.is_some();
+    if let Some(damage) = damage.filter(|_| needs_settings) {
+        eprintln!("Note: {}", damage.explain());
+        if command == "public" {
+            // A lost password would let everybody in.
+            return Err(Error::other(
+                "The server was not opened to the internet. Look at the settings first. \"bsm setup\" with the \
+                 options that are missing, such as --password, saves them again.",
+            ));
+        }
+        fsutil::damage_news(); // told already
+    }
+    let damaged = damage_found && command != "setup";
+    // Another program may have saved something since they were read.
+    let save = |settings: &mut Settings| -> Result<(), Error> {
+        if damaged {
+            // The file would look whole again, with an empty password in it.
+            return Err(Error::other(
+                "Nothing was saved or started, because some of your settings are lost. Look through them in the \
+                 window app, or use \"bsm setup\" with the options that are missing, such as --password.",
+            ));
+        }
+        *settings = settings.save_changes(&before, &data)?.sanitized();
+        Ok(())
+    };
     settings.sanitize();
-    if matches!(args.command.as_str(), "setup" | "start") && !args.port_given {
+    if matches!(args.command.as_str(), "setup" | "start" | "resume") && !args.port_given {
         bsm_core::vpn::apply_forwarded_port(&mut settings, &log);
     }
 
@@ -681,7 +747,7 @@ fn run() -> Result<i32, Error> {
                 settings.rules.set(name.trim(), value)?;
             }
             if !args.positional.is_empty() {
-                settings.save(&data)?;
+                save(&mut settings)?;
             }
             for ((name, value), (_, help)) in settings.rules.values().iter().zip(rules::HELP) {
                 let value = if value.is_empty() { "-" } else { value };
@@ -727,7 +793,7 @@ fn run() -> Result<i32, Error> {
             }
             if !args.positional.is_empty() {
                 settings.sanitize();
-                settings.save(&data)?;
+                save(&mut settings)?;
             }
             let mods = script_mods::list(&data);
             for m in &mods {
@@ -756,7 +822,7 @@ fn run() -> Result<i32, Error> {
         }
         "setup" => {
             server::validate_settings(&settings)?;
-            settings.save(&data)?;
+            save(&mut settings)?;
             let env = Env::discover(settings);
             match server::run_setup(
                 &env,
@@ -769,16 +835,49 @@ fn run() -> Result<i32, Error> {
         }
         "public" => {
             server::validate_settings(&settings)?;
-            settings.save(&data)?;
+            save(&mut settings)?;
             go_public(&Env::discover(settings), args.yes, !args.no_firewall)
         }
-        "start" => {
+        "start" | "resume" => {
+            if args.command == "resume" {
+                use bsm_core::saves;
+                let env = Env::discover(settings.clone());
+                if server::status(&env).state != State::Stopped || public::current(&env).is_some() {
+                    return Err(Error::other("Stop the server before resuming locally."));
+                }
+                if left_out::list(&data, &settings).iter().any(|o| o.part == left_out::Part::Menu) {
+                    return Err(Error::other("The save script is disabled. Check the server setup."));
+                }
+                let maps = env.content();
+                let slots = saves::list_all(&env.server_dir)?;
+                let save = saves::latest(&slots, |map| maps.map(map).is_some())
+                    .ok_or_else(|| Error::other("No playable saved game found."))?;
+                if !saves::compatible(&settings, save) {
+                    return Err(Error::other(
+                        "The latest save conflicts with the selected rotation or save.",
+                    ));
+                }
+                let backup = saves::backup_resume(&env.server_dir, save)?;
+                println!(
+                    "Resuming {} at round {} from slot {}. Backup: {}",
+                    save.map,
+                    save.round,
+                    save.slot,
+                    backup.display()
+                );
+                settings.map.clone_from(&save.map);
+                settings.continue_save.clone_from(&save.slot);
+            }
             server::validate_settings(&settings)?;
-            settings.save(&data)?;
+            save(&mut settings)?;
             let mut env = Env::discover(settings);
-            public::close(&env, &log);
+            if !env.has_server_files() {
+                if let Err(e) = server::server_files_at_hand(&env) {
+                    return missing_files(e);
+                }
+            }
             // Another one if that was taken.
-            env.settings.port = server::start(&env, &log)?.port;
+            env.settings.port = public::start_at_home(&env, &log)?.port;
             if let Some(secs) = args.wait {
                 let time = Duration::from_secs(secs);
                 let st = if args.mend {
@@ -989,21 +1088,26 @@ fn run() -> Result<i32, Error> {
             let env = Env::discover(settings);
             let status = server::status(&env);
             let port = status.port;
-            if let Some(open) = public::current(&env).filter(|_| status.state != State::Stopped) {
-                println!(
-                    "OPEN TO THE INTERNET\n\n  {}\n",
-                    net::connect_to(&open.address, &env.settings.password)
-                );
+            // A friend code is of use once BOIII's master server knows it.
+            let works =
+                |o: &public::Opening| o.friend_code().is_none() || bsm_core::direct::is_known(&env.data_dir);
+            let open = public::current(&env).filter(|o| status.state != State::Stopped && works(o));
+            if let Some(open) = &open {
+                let title = if open.friend_code().is_some() { "FRIEND CODE" } else { "SERVER ADDRESS" };
+                println!("{title}\n\n  {}\n", net::connect_to(&open.address, &env.settings.password));
                 sent_invite::note(&env.data_dir, &open.address);
             }
             println!(
                 "{}",
                 net::join_help(port, &env.settings.password, &net::addresses()).replace("\r\n", "\n")
             );
-            println!("TO SEND TO FRIENDS\n\n{}", message_for_friends(&env, port).replace("\r\n", "\n"));
+            println!(
+                "TO SEND TO FRIENDS\n\n{}",
+                message_for_friends(&env, port, open.as_ref()).replace("\r\n", "\n")
+            );
             let running = status.state != State::Stopped;
-            let reach = Reach::of(&env.settings, running, running && public::current(&env).is_some());
-            if !matches!(reach, Reach::Internet | Reach::Tunnel) {
+            let reach = Reach::of(&env.settings, running, open.as_ref().map(|open| open.address.as_str()));
+            if !matches!(reach, Reach::Internet | Reach::Friends | Reach::Tunnel) {
                 let addresses = net::addresses();
                 if let Some(limit) = net::preferred(&addresses).and_then(|a| net::limit_of_invite(a.kind)) {
                     println!("Note: {} (bsm public)\n", limit);
@@ -1017,7 +1121,7 @@ fn run() -> Result<i32, Error> {
             if let Some(u) = args.steam_user {
                 settings.steam_user = u;
             }
-            settings.save(&data)?;
+            save(&mut settings)?;
             let env = Env::discover(settings);
             if env.settings.server_dir.is_some() {
                 return Err(Error::other(
@@ -1105,11 +1209,38 @@ fn main() {
     if std::env::args_os().len() == 1 && bsm_core::proc::has_own_console() {
         return show_the_way();
     }
-    match run() {
+    let result = run();
+    tell_of_damage(&|news| eprintln!("Note: {news}"));
+    match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("error: {}", e.to_string().replace("\r\n", "\n"));
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// docs/COMPATIBILITY.md promises all options that the help lists.
+    #[test]
+    fn every_option_in_the_help_is_known() {
+        let listed: Vec<&str> = HELP
+            .split(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+            .filter(|word| word.len() > 2 && word.starts_with("--"))
+            .collect();
+        assert!(listed.contains(&"--port") && listed.contains(&"--steam-user"), "{listed:?}");
+        let parse = |option: &str| {
+            let words = ["start", option].map(String::from).into_iter();
+            parse(words, &mut Settings::default()).map(drop)
+        };
+        for option in listed {
+            if let Err(why) = parse(option) {
+                assert_eq!(why, format!("{option} needs a value"));
+            }
+        }
+        assert_eq!(parse("--dance"), Err("unknown option --dance".into()));
     }
 }

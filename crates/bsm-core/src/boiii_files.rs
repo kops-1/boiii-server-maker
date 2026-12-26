@@ -14,23 +14,64 @@ use std::path::{Path, PathBuf};
 const LIST: &str = "https://r2.ezz.lol/boiii.json";
 const FILES: &str = "https://r2.ezz.lol/boiii/";
 /// The file that BOIII looks for at its start.
-const NEEDED: &str = "data/launcher/main.html";
+const MAIN_PAGE: &str = "data/launcher/main.html";
+/// It makes a server load its map (`sv_skip_lobby`). A folder of an older
+/// BOIII does not have it.
+const LOBBY_SCRIPT: &str = "data/lobby_scripts/server_lobby_selector/__init__.lua";
+/// What a server does not get to a map without. The first is there last.
+const NEEDED: [&str; 2] = [MAIN_PAGE, LOBBY_SCRIPT];
 /// More than this is not what BOIII's data files are today (8 MB).
 const MOST_BYTES: u64 = 500_000_000;
 const AT_ONCE: usize = 50;
 
-/// Whether a server would end with "Missing required data".
+/// Whether a server would end with "Missing required data", or never load a map.
 pub fn missing(boiii_dir: &Path) -> bool {
-    !on_disk(boiii_dir, NEEDED).is_file()
+    NEEDED.iter().any(|name| !on_disk(boiii_dir, name).is_file())
 }
 
-/// Fetches the files if they are missing.
-pub fn fetch_if_missing(boiii_dir: &Path, work_dir: &Path, log: &dyn Fn(&str)) -> Result<()> {
+/// Whether BOIII's own lobby script is there.
+pub fn has_lobby_script(boiii_dir: &Path) -> bool {
+    on_disk(boiii_dir, LOBBY_SCRIPT).is_file()
+}
+
+/// Fetches the files if they are missing. `own_lobby_script`: the server's
+/// folder has a lobby script too, so the server starts without BOIII's.
+pub fn fetch_if_missing(
+    boiii_dir: &Path,
+    work_dir: &Path,
+    own_lobby_script: bool,
+    log: &dyn Fn(&str),
+) -> Result<()> {
+    fetch_if_missing_from(LIST, FILES, boiii_dir, work_dir, own_lobby_script, log)
+}
+
+fn fetch_if_missing_from(
+    list: &str,
+    files: &str,
+    boiii_dir: &Path,
+    work_dir: &Path,
+    own_lobby_script: bool,
+    log: &dyn Fn(&str),
+) -> Result<()> {
     if !missing(boiii_dir) {
         return Ok(());
     }
+    if on_disk(boiii_dir, MAIN_PAGE).is_file() {
+        log("BOIII's data files are of an older version: getting its lobby script.");
+        return match fetch(list, files, boiii_dir, work_dir, log) {
+            Err(e) if own_lobby_script => {
+                log(&format!("Note: that did not work ({e}). The one in the server folder is used."));
+                Ok(())
+            }
+            Err(e) => Err(Error::Other(format!(
+                "BOIII's lobby script is missing, and a server does not load a map without it. It could not be \
+                 downloaded: {e} Try again later, or start BOIII once as the game: it then gets it itself."
+            ))),
+            Ok(()) => Ok(()),
+        };
+    }
     log("BOIII has not run on this PC yet: getting its data files.");
-    fetch(LIST, FILES, boiii_dir, work_dir, log).map_err(|e| {
+    fetch(list, files, boiii_dir, work_dir, log).map_err(|e| {
         Error::Other(format!(
             "BOIII's data files are missing, and a server does not start without them. They could not be downloaded: {e} \
              Try again later, or start BOIII once as the game: it then gets them itself."
@@ -72,7 +113,7 @@ fn parse(list: &str) -> Option<Vec<Item>> {
         !part.is_empty() && part.chars().all(plain) && !part.starts_with('.') && !part.ends_with(['.', ' '])
     };
     let bytes = items.iter().try_fold(0u64, |sum, item| sum.checked_add(item.size))?;
-    let complete = items.iter().any(|item| item.name == NEEDED);
+    let complete = items.iter().any(|item| item.name == MAIN_PAGE);
     let safe = items.iter().all(|item| item.name.split('/').all(fine) && item.sha1.len() == 40);
     (complete && safe && bytes < MOST_BYTES).then_some(items)
 }
@@ -92,8 +133,18 @@ fn fetch_to(list: &str, files: &str, work: &Path, boiii_dir: &Path, log: &dyn Fn
     let mut items = parse(&text).ok_or_else(|| Error::other("the list of files is not as expected."))?;
     // What is there already is left alone: BOIII itself brings it up to date.
     items.retain(|item| !on_disk(boiii_dir, &item.name).is_file());
+    // In a folder of an older version, the other new files wait for that too:
+    // half of a new version beside an old one is no good.
+    if on_disk(boiii_dir, MAIN_PAGE).is_file() {
+        items.retain(|item| NEEDED.contains(&item.name.as_str()));
+        if items.is_empty() {
+            // A BOIII that has no such file does not need it.
+            log("BOIII does not have this file any more.");
+            return Ok(());
+        }
+    }
     // The one BOIII looks for goes last: when it is there, so are the others.
-    items.sort_by_key(|item| item.name == NEEDED);
+    items.sort_by_key(|item| item.name == MAIN_PAGE);
 
     let address = |item: &Item| format!("{files}{}?{}", item.name.replace(' ', "%20"), item.sha1);
     let new = work.join("new");
@@ -136,7 +187,7 @@ fn fetch_to(list: &str, files: &str, work: &Path, boiii_dir: &Path, log: &dyn Fn
         }
         crate::fsutil::copy_file(&on_disk(&new, &item.name), &to, &mut |_| {})?;
     }
-    log("BOIII's data files are complete.");
+    log("BOIII's data files are in place.");
     Ok(())
 }
 
@@ -196,6 +247,7 @@ mod tests {
         let files = [
             ("boiii.exe", "the program"),
             ("data/launcher/main.html", "<html>"),
+            (LOBBY_SCRIPT, "lobby"),
             ("data/scripts/cp/empty.gsh", ""),
             ("data/scripts/zm/two words.gsc", "script"),
             ("data/lua/mine.lua", "theirs"),
@@ -222,10 +274,42 @@ mod tests {
         asked.sort();
         let page = format!("data/launcher/main.html?{}", sha1("<html>"));
         let script = format!("data/scripts/zm/two%20words.gsc?{}", sha1("script"));
-        assert_eq!(asked, [page, script, "list".into()]);
+        let lobby = format!("{LOBBY_SCRIPT}?{}", sha1("lobby"));
+        assert_eq!(asked, [page, lobby, script, "list".into()]);
 
         // Nothing is asked when they are there.
-        fetch_if_missing(&boiii, &work, &|line| panic!("{line}")).unwrap();
+        fetch_if_missing(&boiii, &work, false, &|line| panic!("{line}")).unwrap();
+    }
+
+    #[test]
+    fn a_folder_of_an_older_boiii_gets_the_lobby_script_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (boiii, work) = (tmp.path().join("boiii"), tmp.path().join("tmp"));
+        let page = on_disk(&boiii, MAIN_PAGE);
+        fs::create_dir_all(page.parent().unwrap()).unwrap();
+        fs::write(&page, "old").unwrap();
+        assert!(missing(&boiii) && !has_lobby_script(&boiii));
+        let get = |address: &str, own: bool| {
+            fetch_if_missing_from(&format!("{address}list"), address, &boiii, &work, own, &|_| {})
+        };
+
+        // The website has nothing: only a script in the server's folder helps.
+        let (nothing, _) = website(Vec::new());
+        assert!(get(&nothing, false).unwrap_err().to_string().contains("lobby script is missing"));
+        get(&nothing, true).unwrap();
+        // A BOIII without this file is no reason not to start.
+        let (without, _) = website(vec![("list".into(), list(&[(MAIN_PAGE, "new")]))]);
+        get(&without, false).unwrap();
+        assert!(missing(&boiii));
+
+        let files = [(MAIN_PAGE, "new"), (LOBBY_SCRIPT, "lobby"), ("data/lua/new.lua", "new")];
+        let mut served: Vec<(String, String)> = vec![("list".into(), list(&files))];
+        served.extend(files.iter().map(|(n, t)| (n.to_string(), t.to_string())));
+        let (address, _) = website(served);
+        get(&address, false).unwrap();
+        assert!(!missing(&boiii) && has_lobby_script(&boiii));
+        assert_eq!(fs::read_to_string(&page).unwrap(), "old");
+        assert!(!on_disk(&boiii, "data/lua/new.lua").exists(), "BOIII brings the rest itself");
     }
 
     #[test]

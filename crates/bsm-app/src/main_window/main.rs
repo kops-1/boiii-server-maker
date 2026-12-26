@@ -10,6 +10,7 @@
 //! * `pages/` draws the sidebar, the status header and one module per tab.
 //!   Drawing never does slow work: buttons only push an [`actions::Action`].
 //! * `actions.rs` carries those actions out after the frame is drawn.
+//! * `saving.rs` brings changed settings to the disk, and back.
 //! * `background.rs` runs slow work (setup, start, network checks) on worker
 //!   threads, which report back through [`background::Message`]s.
 #![windows_subsystem = "windows"]
@@ -20,7 +21,10 @@ mod i18n;
 mod icons;
 mod overlay;
 mod pages;
+mod saving;
 mod shell;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod thumbs;
 mod widgets;
@@ -40,18 +44,21 @@ use bsm_core::script_errors::ScriptError;
 use bsm_core::script_mods::ScriptMod;
 use bsm_core::server::{self, Check, Mended, Seen, State, Status};
 use bsm_core::server_log::Line;
-use bsm_core::settings::Settings;
+use bsm_core::settings::{OnDisk, Settings};
 use bsm_core::steam::ServerTool;
-use bsm_core::{autostart, content, crash, install, net, paths, sent_invite, update, APP_TITLE, VERSION};
+use bsm_core::{
+    autostart, content, crash, fsutil, install, net, paths, sent_invite, update, APP_TITLE, VERSION,
+};
 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use eframe::{egui, egui_wgpu, wgpu};
+use i18n::{tl, tlf};
 use pages::Picker;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use theme::{apply_style, BG, WARN};
 use widgets::icon_label;
 use widgets::keyboard;
@@ -94,6 +101,31 @@ struct Discovery {
     server_files: bool,
     /// How far Steam is with them.
     tool: ServerTool,
+}
+
+/// A public start belongs to this window and these settings only. Steam
+/// does not signal dismissal of its install prompt, so expire an unstarted
+/// request. An active download can take as long as it needs.
+struct PendingPublic {
+    settings: Settings,
+    requested: Instant,
+    installing: bool,
+}
+
+impl PendingPublic {
+    fn new(settings: Settings, tool: ServerTool) -> Self {
+        Self { settings, requested: Instant::now(), installing: tool == ServerTool::Installing }
+    }
+
+    fn cancelled(&mut self, settings: &Settings, tool: ServerTool, running: bool) -> bool {
+        if self.settings != *settings || running {
+            return true;
+        }
+        if tool == ServerTool::Installing {
+            self.installing = true;
+        }
+        tool == ServerTool::NotThere && (self.installing || self.requested.elapsed().as_secs() >= 180)
+    }
 }
 
 impl Discovery {
@@ -151,6 +183,9 @@ enum Closing {
     Server,
 }
 
+/// In points. A laptop with 1080 lines at 200 % has about 460 above the taskbar.
+const SMALLEST: [f32; 2] = [760.0, 440.0];
+
 /// For [`App::queued`], not for `--do`.
 const STOP_AND_CLOSE: &str = "stop and close";
 
@@ -182,6 +217,20 @@ impl Dialog {
         }
     }
 
+    /// The server is down, and is started again as soon as that works.
+    fn about_trying() -> Self {
+        Dialog {
+            title: "The server does not start yet".into(),
+            text: "This program tries again every few minutes. It can go on with that in the background, \
+                   without this window."
+                .into(),
+            yes: "Keep trying",
+            no: Some("Stop trying"),
+            cancel: true,
+            reply: None,
+        }
+    }
+
     /// A message with a single OK button.
     fn notice(title: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into().replace("\r\n", "\n");
@@ -194,8 +243,12 @@ struct App {
     window: HWND,
     /// Settings as edited in the window.
     settings: Settings,
-    /// Settings as last written to disk; compared with `settings` to autosave.
+    /// The same when they were last in line with the file (see `saving.rs`).
     saved: Settings,
+    saver: saving::Saver,
+    /// Why the settings could not be read yet. Until they are, the window
+    /// shows the defaults, and nothing is saved or started with those.
+    unread: Option<String>,
     /// Why the edited settings cannot be saved yet, shown under the page.
     settings_error: Option<String>,
 
@@ -206,6 +259,10 @@ struct App {
     status: Option<Status>,
     /// How players on the internet reach the server, while it is public.
     public: Option<Opening>,
+    listing: background::ListingCheck,
+    /// BOIII's master server knows the server's friend code.
+    code_works: bool,
+    pending_public: Option<PendingPublic>,
     /// This PC's addresses, kept up to date by the status poller.
     addresses: Vec<net::Addr>,
     /// Who is in the game, or why that cannot be told.
@@ -238,6 +295,8 @@ struct App {
     /// Tells the status poller that the player list is on screen.
     players_visible: Arc<AtomicBool>,
     /// Last server state seen, so state changes can be written to the log.
+    ready_pid: Option<u32>,
+    pending_status_alert: bool,
     last_state: Option<State>,
     log: Vec<String>,
     /// Title of the job running on a worker thread, if any.
@@ -259,7 +318,14 @@ struct App {
     /// The map gallery, while it is open, and what is searched in it.
     picker: Option<Picker>,
     map_search: String,
+    game_night: pages::GameNight,
+    quick_play: Option<pages::QuickPlay>,
     preset_name: String,
+    /// The server is down, and is started again as soon as that works.
+    retrying: bool,
+    /// When a start with Windows is tried again that found the settings held.
+    resume_at: Option<Instant>,
+    recap: Option<scores::Recap>,
     scores: Vec<Game>,
     scores_by_player: bool,
     log_search: String,
@@ -277,7 +343,7 @@ struct App {
     queued: Vec<String>,
     /// What the in-game script last reported (live actions), if anything.
     live: Option<LiveStatus>,
-    /// The "Send to all players" box.
+    /// The box for a message in the middle of the screen.
     live_text: String,
     /// Slot for "Save now".
     live_slot: String,
@@ -289,6 +355,8 @@ struct App {
     files_came: bool,
     /// What the server files were needed for: Go public, and not Start server.
     wants_public: bool,
+    /// What a dialog asks about, and the answer to come.
+    asked: Option<(Action, Receiver<bool>)>,
 }
 
 impl App {
@@ -296,8 +364,8 @@ impl App {
         apply_style(&cc.egui_ctx);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let data = paths::data_dir();
-        let settings = Settings::load(&data);
-        let (tx, rx) = channel();
+        let found = OnDisk::read(&data);
+        let games = scores::load(&data);
         // BSM_START_TAB opens a given page first (used for screenshots and support).
         let tab = match std::env::var("BSM_START_TAB").unwrap_or_default().to_lowercase().as_str() {
             "rules" => Tab::Rules,
@@ -318,17 +386,54 @@ impl App {
         };
         let mut app = App {
             window,
+            addresses: net::addresses(),
+            banned: rcon::banned(&data),
+            update: update::known(&data),
+            starts_with_windows: std::env::current_exe().is_ok_and(|exe| autostart::is_on(&exe)),
+            log: vec![format!("{APP_TITLE} {VERSION} - data folder: {}", data.display())],
+            recap: scores::recap(&games),
+            scores: scores::best(games),
+            queued: {
+                let args: Vec<String> = std::env::args().collect();
+                args.windows(2).filter(|w| w[0] == "--do").map(|w| w[1].to_lowercase()).collect()
+            },
+            ..App::with(Settings::default(), tab)
+        };
+        match found {
+            Ok(disk) => app.begin_with(&disk),
+            Err(e) => app.unread = Some(e.to_string()),
+        }
+        shell::fit_on_screen(window);
+        app.start_status_poller(cc.egui_ctx.clone());
+        app.start_server_log(cc.egui_ctx.clone());
+        app.start_update_look(cc.egui_ctx.clone());
+        app.start_steam_look(cc.egui_ctx.clone());
+        app.refresh(&cc.egui_ctx);
+        app
+    }
+
+    /// A window that knows nothing of this PC yet. It starts no threads, so the
+    /// tests can draw it.
+    fn with(settings: Settings, tab: Tab) -> Self {
+        let (tx, rx) = channel();
+        App {
+            window: std::ptr::null_mut(),
             saved: settings.clone(),
             settings,
+            saver: Default::default(),
+            unread: None,
             tab,
             discovery: Discovery::default(),
             discovered: false,
             status: None,
             public: None,
-            addresses: net::addresses(),
+            listing: Default::default(),
+            code_works: false,
+            pending_public: None,
+            addresses: Vec::new(),
             players: Vec::new(),
             players_error: None,
-            banned: rcon::banned(&data),
+            banned: Vec::new(),
             vitals: None,
             seen: None,
             started_with: None,
@@ -336,14 +441,16 @@ impl App {
             newer: Vec::new(),
             mended: None,
             old_invite: None,
-            update: update::known(&data),
+            update: None,
             left_out: Vec::new(),
             focus: None,
             message: String::new(),
-            starts_with_windows: std::env::current_exe().is_ok_and(|exe| autostart::is_on(&exe)),
+            starts_with_windows: false,
             players_visible: Arc::default(),
+            ready_pid: None,
+            pending_status_alert: false,
             last_state: None,
-            log: vec![format!("{APP_TITLE} {VERSION} - data folder: {}", data.display())],
+            log: Vec::new(),
             busy: None,
             closing: None,
             close_anyway: false,
@@ -356,9 +463,14 @@ impl App {
             pictures: HashMap::new(),
             picker: None,
             map_search: String::new(),
+            game_night: pages::GameNight::default(),
+            quick_play: None,
             preset_name: String::new(),
             settings_error: None,
-            scores: scores::best(scores::load(&data)),
+            retrying: false,
+            resume_at: None,
+            recap: None,
+            scores: Vec::new(),
             scores_by_player: false,
             log_search: String::new(),
             server_log: Vec::new(),
@@ -368,10 +480,7 @@ impl App {
             console_history: Vec::new(),
             console_at: 0,
             saves: Vec::new(),
-            queued: {
-                let args: Vec<String> = std::env::args().collect();
-                args.windows(2).filter(|w| w[0] == "--do").map(|w| w[1].to_lowercase()).collect()
-            },
+            queued: Vec::new(),
             live: None,
             live_text: String::new(),
             live_slot: "1".into(),
@@ -379,13 +488,28 @@ impl App {
             needs_files: Arc::default(),
             files_came: false,
             wants_public: false,
-        };
-        app.start_status_poller(cc.egui_ctx.clone());
-        app.start_server_log(cc.egui_ctx.clone());
-        app.start_update_look(cc.egui_ctx.clone());
-        app.start_steam_look(cc.egui_ctx.clone());
-        app.refresh(&cc.egui_ctx);
-        app
+            asked: None,
+        }
+    }
+
+    /// The first time that the settings could be read.
+    fn begin_with(&mut self, disk: &OnDisk) {
+        self.unread = None;
+        self.settings = disk.settings();
+        self.saved = self.settings.clone();
+        self.saver = saving::Saver::new(disk);
+        let Some(damage) = &disk.damage else { return };
+        fsutil::damage_news(); // told here
+        self.log.push(damage.explain());
+        let mut text =
+            tlf("{}\n\nLook through your settings before you start the server.", &[&damage.explain()]);
+        // Without its password, for example, it would be open to everybody.
+        let starts = |action: &String| matches!(action.as_str(), "start" | "public" | autostart::ACTION);
+        if self.queued.iter().any(starts) {
+            self.queued.retain(|action| !starts(action));
+            text += &tl(" It was not started by itself because of this.");
+        }
+        self.dialog = Some(Dialog::notice("Some settings are lost", text));
     }
 
     fn running(&self) -> bool {
@@ -405,26 +529,47 @@ impl App {
         self.public.as_ref().filter(|_| self.running())
     }
 
+    /// The same, once players can use it: BOIII's master server has to know a
+    /// friend code first.
+    fn way_in(&self) -> Option<&Opening> {
+        self.open_to_internet().filter(|open| open.friend_code().is_none() || self.code_works)
+    }
+
     fn needed_by_players(&self) -> Needed {
         content::needed(&self.discovery.maps, &self.discovery.mods, &self.settings)
     }
 
-    /// The command a friend pastes into the game console.
-    fn invite(&self) -> String {
-        let port = self.server_port();
-        let public = self.open_to_internet().map(|o| o.address.as_str());
+    /// Friends join with this code of the server; there is no other way in.
+    fn friend_code(&self) -> Option<&str> {
+        self.way_in().filter(|_| self.settings.tunnel_address().is_none())?.friend_code()
+    }
+
+    /// Where friends find the server.
+    fn invite_address(&self) -> String {
+        let public = self.way_in().map(|o| o.address.as_str());
         if let Some(address) = self.settings.tunnel_address().or(public) {
-            return net::connect_to(address, &self.settings.password);
+            return address.into();
         }
-        let ip =
-            net::preferred(&self.addresses).map(|a| a.ip.to_string()).unwrap_or_else(|| "127.0.0.1".into());
-        net::connect_command(&ip, port, &self.settings.password)
+        let ip = net::preferred(&self.addresses).map_or("127.0.0.1".into(), |a| a.ip.to_string());
+        format!("{ip}:{}", self.server_port())
+    }
+
+    /// The command a friend pastes into the game console, or what to do with
+    /// the friend code.
+    fn invite(&self) -> String {
+        net::connect_to(&self.invite_address(), &self.settings.password)
     }
 
     /// Who cannot use that command.
     fn limit_of_invite(&self) -> Option<&'static str> {
-        if self.settings.tunnel_address().is_some() || self.open_to_internet().is_some() {
+        if self.settings.tunnel_address().is_some() || self.way_in().is_some() {
             return None;
+        }
+        if self.open_to_internet().is_some() {
+            return Some(
+                "BOIII's master server does not know the friend code yet. Until then, this works in your home \
+                 network only.",
+            );
         }
         net::limit_of_invite(net::preferred(&self.addresses)?.kind)
     }
@@ -432,7 +577,7 @@ impl App {
     /// The invite is on the clipboard, on its way to the friends.
     fn invite_was_copied(&mut self) {
         if self.settings.tunnel_address().is_none() {
-            if let Some(open) = self.open_to_internet() {
+            if let Some(open) = self.way_in() {
                 sent_invite::note(&paths::data_dir(), &open.address);
             }
         }
@@ -460,7 +605,13 @@ impl App {
         let (what, question) = if let Some(job) = job {
             (Closing::Halfway, Dialog::before_closing(&job))
         } else if self.has_own_server() && !install::is_closing_windows() {
-            (Closing::Server, Dialog::about_the_server(self.open_to_internet().is_some()))
+            (
+                Closing::Server,
+                match self.retrying && !self.running() {
+                    true => Dialog::about_trying(),
+                    false => Dialog::about_the_server(self.open_to_internet().is_some()),
+                },
+            )
         } else {
             return;
         };
@@ -472,9 +623,10 @@ impl App {
         }
     }
 
-    /// A server that this program started is running.
+    /// A server that this program started is running, or is started again as
+    /// soon as that works.
     fn has_own_server(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| s.managed && s.state != State::Stopped)
+        self.retrying || self.status.as_ref().is_some_and(|s| s.managed && s.state != State::Stopped)
     }
 
     /// Closes the window. A running server is looked after without it.
@@ -515,33 +667,74 @@ impl App {
     }
 
     /// Saves the settings shortly after they change, when they are valid.
-    fn autosave(&mut self) {
-        if self.settings == self.saved || self.busy.is_some() {
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.unread.is_some() || !self.saver.has_arrived(&mut self.settings, &mut self.saved, now) {
             return;
         }
-        let mut s = self.settings.clone();
-        s.sanitize();
-        match server::validate_settings(&s) {
-            Ok(()) => {
-                self.settings_error = None;
-                if s.save(&paths::data_dir()).is_ok() {
-                    self.saved = self.settings.clone();
-                }
-            }
-            Err(e) => self.settings_error = Some(e.to_string()),
+        let Some(wait) = self.saver.wait(&self.settings, &self.saved, now) else {
+            self.settings_error = None;
+            return;
+        };
+        if let Err(e) = server::validate_settings(&self.settings.sanitized()) {
+            self.settings_error = Some(e.to_string());
+            return;
         }
+        self.settings_error = self.saver.error.clone();
+        if !wait.is_zero() {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        let wake = ctx.clone();
+        self.saver.begin(&self.settings, &self.saved, &paths::data_dir(), move || wake.request_repaint());
+    }
+
+    fn save_now(&mut self) -> bsm_core::Result<()> {
+        self.saver.save_now(&mut self.settings, &mut self.saved, &paths::data_dir())
     }
 
     /// `BoiiiServerMaker.exe --do start` (also public, stop, resume, setup, netcheck, favorite, report),
     /// for shortcuts and scripts. Runs one queued action whenever the window is idle.
     fn run_queued_action(&mut self, ctx: &egui::Context) {
         let idle = self.discovered && self.busy.is_none() && self.dialog.is_none();
-        if idle && std::mem::take(&mut self.files_came) && !self.running() {
+        let running = self.running();
+        if self
+            .pending_public
+            .as_mut()
+            .is_some_and(|p| p.cancelled(&self.settings, self.discovery.tool, running))
+        {
+            self.pending_public = None;
+            self.toast("Automatic public start cancelled.");
+        }
+        if idle
+            && self.pending_public.is_some()
+            && (self.discovery.tool == ServerTool::Installed || self.discovery.server_files)
+        {
+            self.pending_public = None;
+            self.files_came = false;
+            self.perform(ctx, Action::HostPublic);
+            return;
+        }
+        if idle && self.pending_public.is_none() && std::mem::take(&mut self.files_came) && !self.running() {
             self.perform(ctx, Action::GoOn);
             return;
         }
         if !idle || self.queued.is_empty() {
             return;
+        }
+        // Nobody may be there to answer a dialog, or to press Start.
+        if self.queued[0] == autostart::ACTION {
+            const AGAIN: Duration = Duration::from_secs(10);
+            if self.resume_at.is_some_and(|at| Instant::now() < at) {
+                return ctx.request_repaint_after(AGAIN);
+            }
+            if let Err(e) = self.save_now() {
+                if self.resume_at.is_none() {
+                    self.log.push(format!("The server is started as soon as the settings can be saved. {e}"));
+                }
+                self.resume_at = Some(Instant::now() + AGAIN);
+                return ctx.request_repaint_after(AGAIN);
+            }
         }
         let action = match self.queued.remove(0).as_str() {
             "start" => Action::Start,
@@ -557,12 +750,84 @@ impl App {
         };
         self.perform(ctx, action);
     }
+
+    /// One picture of the window. Nothing is carried out yet.
+    fn draw(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        self.sidebar(ctx);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(16.0)))
+            .show(ctx, |ui| {
+                if let Some(e) = &self.unread {
+                    let text = tlf(
+                        "Your settings could not be read yet, so nothing is saved or started. This program keeps trying. {}",
+                        &[e],
+                    );
+                    icon_label(ui, icons::WARNING, &text, 14.5, WARN);
+                }
+                let usable = self.dialog.is_none() && self.picker.is_none() && self.unread.is_none();
+                ui.add_enabled_ui(usable, |ui| {
+                    let scrolls = self.top_scrolls(ui);
+                    if !scrolls {
+                        self.top(ui, ctx, actions);
+                    }
+                    // Each page keeps its own place.
+                    let area = egui::ScrollArea::vertical().id_salt(self.tab as usize);
+                    let page = area.auto_shrink([false, false]).show(ui, |ui| {
+                        if scrolls {
+                            self.top(ui, ctx, actions);
+                        }
+                        match self.tab {
+                            Tab::Host => self.host_page(ui, ctx, actions),
+                            Tab::Rules => self.rules_page(ui),
+                            Tab::Mods => self.mods_page(ui, actions),
+                            Tab::Cheats => self.cheats_page(ui, actions),
+                            Tab::Graphics => self.graphics_page(ui),
+                            Tab::InGame => self.ingame_page(ui, actions),
+                            Tab::Friends => self.friends_page(ui, actions),
+                            Tab::Automation => self.automation_page(ui, actions),
+                            Tab::Scores => self.scores_page(ui),
+                            Tab::Setup => self.setup_page(ui, actions),
+                            Tab::Log => self.log_page(ui, actions),
+                        }
+                        keyboard(ui);
+                    });
+                    // egui's Tab key stops here when the page is longer than the window.
+                    let words = i18n::tl("The page. Page Up and Page Down scroll it.");
+                    ctx.accesskit_node_builder(page.id.with("area"), |node| node.set_name(words));
+                });
+            });
+        self.map_gallery(ctx);
+        self.draw_overlays(ctx);
+    }
+
+    /// What is above the page: the state of the server, and what has to be said.
+    fn top(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let before = ui.cursor().top();
+        self.header(ui, ctx, actions);
+        ui.add_space(12.0);
+        self.restart_notice(ui, actions);
+        if let Some(e) = &self.settings_error {
+            icon_label(ui, icons::WARNING, &format!("Not saved yet: {e}"), 14.5, WARN);
+        }
+        let height = ui.cursor().top() - before;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("top"), height));
+    }
+
+    /// In a low window that would leave no room for the page, so it scrolls away with it.
+    fn top_scrolls(&self, ui: &egui::Ui) -> bool {
+        const PAGE: f32 = 260.0;
+        let height: f32 = ui.data(|d| d.get_temp(egui::Id::new("top"))).unwrap_or(0.0);
+        ui.available_height() < height + PAGE
+    }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         i18n::set_language(&self.settings.language);
         self.handle_messages(ctx);
+        if self.pending_status_alert && ctx.input(|i| i.focused) && self.dialog.is_none() {
+            self.show_status_alert();
+        }
         self.ask_before_closing(ctx);
         self.players_visible.store(self.tab == Tab::Host, Ordering::Relaxed);
         self.server_log_visible.store(self.tab == Tab::Log && self.log_view == 1, Ordering::Relaxed);
@@ -573,55 +838,30 @@ impl eframe::App for App {
             self.focus = ctx.memory(|m| m.focused());
         }
 
-        self.sidebar(ctx);
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(BG).inner_margin(egui::Margin::same(16.0)))
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(self.dialog.is_none() && self.picker.is_none(), |ui| {
-                    self.header(ui, ctx, &mut actions);
-                    ui.add_space(12.0);
-                    self.restart_notice(ui, &mut actions);
-                    if let Some(e) = &self.settings_error {
-                        icon_label(ui, icons::WARNING, &format!("Not saved yet: {e}"), 14.5, WARN);
-                    }
-                    // Each page keeps its own place.
-                    let area = egui::ScrollArea::vertical().id_salt(self.tab as usize);
-                    let page = area.auto_shrink([false, false]).show(ui, |ui| {
-                        match self.tab {
-                            Tab::Host => self.host_page(ui, ctx, &mut actions),
-                            Tab::Rules => self.rules_page(ui),
-                            Tab::Mods => self.mods_page(ui, &mut actions),
-                            Tab::Cheats => self.cheats_page(ui, &mut actions),
-                            Tab::Graphics => self.graphics_page(ui),
-                            Tab::InGame => self.ingame_page(ui, &mut actions),
-                            Tab::Friends => self.friends_page(ui, &mut actions),
-                            Tab::Automation => self.automation_page(ui, &mut actions),
-                            Tab::Scores => self.scores_page(ui),
-                            Tab::Setup => self.setup_page(ui, &mut actions),
-                            Tab::Log => self.log_page(ui, &mut actions),
-                        }
-                        keyboard(ui);
-                    });
-                    // egui's Tab key stops here when the page is longer than the window.
-                    let words = "The page. Page Up and Page Down scroll it.";
-                    ctx.accesskit_node_builder(page.id.with("area"), |node| node.set_name(words));
-                });
-            });
-        self.map_gallery(ctx);
-        self.draw_overlays(ctx);
-
-        for action in actions {
+        self.draw(ctx, &mut actions);
+        // Nothing is done with settings that nobody knows yet.
+        if let Some(action) = self.agreed_to().filter(|_| self.unread.is_none()) {
             self.perform(ctx, action);
         }
+
+        for action in actions.into_iter().filter(|_| self.unread.is_none()).collect::<Vec<_>>() {
+            self.ask_or_perform(ctx, action);
+        }
         self.run_queued_action(ctx);
-        self.autosave();
+        self.autosave(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let mut s = self.settings.clone();
-        s.sanitize();
-        if server::validate_settings(&s).is_ok() {
-            let _ = s.save(&paths::data_dir());
+        let has_work = self.unread.is_none() && self.saver.has_work(&self.settings, &self.saved);
+        if !has_work || server::validate_settings(&self.settings.sanitized()).is_err() {
+            return;
+        }
+        // The last chance: another program may hold the file for a moment.
+        for _ in 0..5 {
+            if self.save_now().is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 }
@@ -684,8 +924,8 @@ fn main() {
     for (way, renderer, wgpu_options) in ways_to_draw() {
         let mut viewport = egui::ViewportBuilder::default()
             .with_title(format!("{APP_TITLE} {VERSION}"))
-            .with_inner_size([1120.0, 800.0])
-            .with_min_inner_size([940.0, 660.0])
+            .with_inner_size([1120.0, 800.0]) // or what the screen has room for
+            .with_min_inner_size(SMALLEST)
             .with_drag_and_drop(true);
         if let Some(icon) = window_icon() {
             viewport = viewport.with_icon(icon);
@@ -716,4 +956,21 @@ fn main() {
         ),
     );
     fall_back_to_classic();
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    #[test]
+    fn cancel_a_stale_install_but_keep_an_active_download() {
+        let s = Settings::default();
+        let mut pending = PendingPublic::new(s.clone(), ServerTool::NotThere);
+        pending.requested -= std::time::Duration::from_secs(181);
+        assert!(pending.cancelled(&s, ServerTool::NotThere, false));
+        assert!(!pending.cancelled(&s, ServerTool::Installing, false));
+        assert!(!pending.cancelled(&s, ServerTool::Installed, false));
+        assert!(pending.cancelled(&s, ServerTool::NotThere, false));
+        assert!(pending.cancelled(&s, ServerTool::Installed, true));
+        assert!(pending.cancelled(&Settings { listed: false, ..s }, ServerTool::Installed, false));
+    }
 }

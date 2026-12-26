@@ -289,7 +289,6 @@ pub(crate) fn own_scripts(s: &Settings) -> [OwnScript; 8] {
 
 /// Writes or removes this tool's scripts in the server folder.
 ///
-/// * The lobby script is written only when the folder has none.
 /// * Each of our own scripts is there exactly while one of its options is on,
 ///   so with everything off a normal game runs without any extra script.
 /// * The display script needs BOIII 3.1 in the server folder; with an older
@@ -297,14 +296,6 @@ pub(crate) fn own_scripts(s: &Settings) -> [OwnScript; 8] {
 /// * The script mods that are switched on are put next to them.
 /// * Nothing of what is left out for now, because it ended a map.
 pub fn install_scripts(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
-    let lobby = env.server_dir.join(LOBBY_SCRIPT_REL);
-    if !lobby.exists() || wiped_text(&lobby) {
-        if let Some(parent) = lobby.parent() {
-            io_ctx(fs::create_dir_all(parent), "create", parent)?;
-        }
-        io_ctx(fs::write(&lobby, LOBBY_SCRIPT), "write", &lobby)?;
-        log("Lobby script added (lets the server load the chosen map directly).");
-    }
     // An earlier name of the display script.
     let old = env.server_dir.join(r"boiii\custom_scripts\zm\servermaker_fog.gsc");
     if old.exists() {

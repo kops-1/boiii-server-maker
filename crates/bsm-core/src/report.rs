@@ -6,12 +6,13 @@
 use crate::rcon;
 use crate::router::is_internet_address;
 use crate::server::{self, Env};
+use crate::settings::{Settings, Unknown};
 use std::net::Ipv4Addr;
 
 /// Lines taken from the end of each log.
 const LINES: usize = 80;
 /// Never put into a report, whatever they hold.
-const PRIVATE_SETTINGS: [&str; 8] = [
+const PRIVATE_SETTINGS: [&str; 11] = [
     "password",
     "steam_user",
     "playit_address",
@@ -20,17 +21,26 @@ const PRIVATE_SETTINGS: [&str; 8] = [
     "presets",
     "discord_webhook",
     "announcements",
+    "messages",
+    "welcome_text",
+    "hud_title",
 ];
 
 /// `program_log`: what the window showed on its Log page. Takes a moment.
 pub fn text(env: &Env, program_log: &[String]) -> String {
     let settings = &env.settings;
-    let mut shown = serde_json::to_value(settings).unwrap_or_default();
+    // What a later version has written may be private: nobody here can tell.
+    let mut known = Settings { unknown: Unknown::default(), ..settings.clone() };
+    known.rules.unknown = Unknown::default();
+    known.rules.welcome.clear();
+    let mut shown = serde_json::to_value(&known).unwrap_or_default();
     if let Some(all) = shown.as_object_mut() {
         all.retain(|key, _| !PRIVATE_SETTINGS.contains(&key.as_str()));
     }
     let yes_no = |b: bool| if b { "yes" } else { "no" };
     let last = program_log.len().saturating_sub(LINES);
+    let program_log = hide_passwords(&program_log[last..].join("\n"));
+    let server_log = hide_passwords(&newest_server_log(env));
     let report = [
         format!("{} {} on Windows {}", crate::APP_TITLE, crate::VERSION, windows_build()),
         server::status(env).summary(),
@@ -43,8 +53,8 @@ pub fn text(env: &Env, program_log: &[String]) -> String {
         crate::left_out::describe(&crate::left_out::list(&env.data_dir, settings)).join("\n"),
         format!("Checklist\n{}", server::format_checks(&server::checks(env))),
         format!("\nSettings\n{shown}"),
-        format!("\nProgram log, last lines\n{}", program_log[last..].join("\n")),
-        format!("\nServer log, last lines\n{}", newest_server_log(env)),
+        format!("\nProgram log, last lines\n{program_log}"),
+        format!("\nServer log, last lines\n{server_log}"),
         format!("\nMistakes of this program\n{}", mistakes(env)),
     ]
     .join("\n");
@@ -88,15 +98,21 @@ impl Private {
         let config = std::fs::read_to_string(env.zone_dir().join(server::CFG_NAME)).unwrap_or_default();
         let console = server::load_run(env).map(|r| r.console_password);
         let home = std::env::var("USERPROFILE").unwrap_or_default();
+        // The running server may still have the one from before.
+        let started = server::started_with(env).map(|s| s.password).unwrap_or_default();
         let mut texts = vec![
+            // As it is written in the settings.
+            (home.replace('\\', r"\\"), "%USERPROFILE%"),
             (home.replace('\\', "/"), "%USERPROFILE%"),
             (home, "%USERPROFILE%"),
             (rcon::password_in(&config).unwrap_or_default(), "<console password>"),
             (console.unwrap_or_default(), "<console password>"),
             (s.playit_address.clone(), "<tunnel address>"),
+            (crate::direct::code(&env.data_dir).unwrap_or_default(), "<friend code>"),
             (s.steam_user.clone(), "<steam account>"),
             (s.discord_webhook.clone(), "<discord webhook>"),
             (s.password.clone(), "<password>"),
+            (started, "<password>"),
         ];
         // Something that short is part of ordinary words.
         texts.retain(|(text, _)| text.len() >= 4);
@@ -116,6 +132,44 @@ impl Private {
         }
         hide_numbers(&text)
     }
+}
+
+/// Whatever stands after "password", "g_password" and the like: one that was
+/// used before, or typed for the console, is not known here. An ordinary word
+/// that follows goes too, which does no harm.
+fn hide_passwords(text: &str) -> String {
+    const WORD: &str = "password";
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in lower.match_indices(WORD) {
+        let after = at + WORD.len();
+        if at < done {
+            continue; // part of a password
+        }
+        let line = lower[after..].lines().next().unwrap_or_default();
+        // `password X`, `"g_password" "X"`, and the answer `"g_password" is: "X"`.
+        let mut rest = line.strip_prefix('"').unwrap_or(line).trim_start();
+        rest = rest.strip_prefix("is:").unwrap_or(rest);
+        rest = rest.trim_start_matches([' ', '\t', ':', '=']);
+        let start = after + line.len() - rest.len();
+        if rest.is_empty() || lower[after..start].trim_matches('"').is_empty() {
+            continue;
+        }
+        let end = match rest.strip_prefix('"') {
+            Some(quoted) => quoted.find('"').map_or(rest.len(), |end| end + 2),
+            // An invite: a password can have spaces.
+            None if lower[..at].ends_with("(~ key): ") => rest.len(),
+            None => rest
+                .find("; connect")
+                .or_else(|| rest.find(|c: char| c.is_whitespace() || c == ';'))
+                .unwrap_or(rest.len()),
+        };
+        out.push_str(&text[done..start]);
+        out.push_str("<password>");
+        done = start + end;
+    }
+    out + &text[done..]
 }
 
 /// Replaces `from`, in capitals or not. `word`: only where no letter or digit
@@ -168,7 +222,48 @@ fn hide_numbers(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::Settings;
+
+    #[test]
+    fn every_password_in_a_log_is_hidden() {
+        for (from, to) in [
+            ("Copied: password old one; connect 1.2.3.4:5", "Copied: password <password>; connect 1.2.3.4:5"),
+            ("the game console (~ key): password old one", "the game console (~ key): password <password>"),
+            ("> g_password foo", "> g_password <password>"),
+            ("> set G_Password \"foo bar\"; status", "> set G_Password <password>; status"),
+            ("\"g_password\" is: \"foo^7\" default: \"\"", "\"g_password\" is: <password> default: \"\""),
+            ("g_password=foo", "g_password=<password>"),
+            ("password password1 x\npassword", "password <password> x\npassword"),
+            ("Passwords stay héro", "Passwords stay héro"),
+        ] {
+            assert_eq!(hide_passwords(from), to);
+        }
+    }
+
+    #[test]
+    fn a_report_hides_what_is_not_in_the_settings_any_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::env::var("USERPROFILE").unwrap();
+        let mut settings = Settings {
+            password: "newer-one".into(),
+            server_dir: Some(std::path::Path::new(&home).join("Servers")),
+            hud_title: "Sams house".into(),
+            ..Default::default()
+        };
+        let started = Settings { password: "started-one".into(), ..settings.clone() };
+        let text_of = |s: &Settings| serde_json::to_string(s).unwrap();
+        std::fs::write(tmp.path().join(crate::settings::STARTED_WITH), text_of(&started)).unwrap();
+        std::fs::write(tmp.path().join("direct.json"), r#"{"code": 123456789012}"#).unwrap();
+        let later = text_of(&settings).replacen('{', r#"{"later_token": "abcxyz","#, 1);
+        settings = serde_json::from_str(&later).unwrap();
+        let env = Env::new(settings, tmp.path().to_path_buf(), Vec::new());
+        let log = ["Copied: password oldest; connect x", "it said started-one", "code 123456789012"];
+        let report = text(&env, &log.map(String::from));
+        let doubled = home.replace('\\', r"\\");
+        for private in ["oldest", "started-one", "123456789012", "abcxyz", "Sams house", &home, &doubled] {
+            assert!(!report.contains(private), "{private} is in:\n{report}");
+        }
+        assert!(report.contains(r"%USERPROFILE%\\Servers") && report.contains("<friend code>"), "{report}");
+    }
 
     #[test]
     fn private_things_are_taken_out() {

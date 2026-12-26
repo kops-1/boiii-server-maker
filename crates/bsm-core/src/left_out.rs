@@ -152,10 +152,10 @@ fn file(data_dir: &Path) -> PathBuf {
 }
 
 /// A new version of this program may have mended its own scripts.
-fn stored(data_dir: &Path) -> Vec<LeftOut> {
-    let mut all: Vec<LeftOut> = fsutil::load_json(&file(data_dir));
+fn stored(data_dir: &Path) -> Result<Vec<LeftOut>> {
+    let mut all: Vec<LeftOut> = fsutil::load_to_change(&file(data_dir))?;
     all.retain(|out| matches!(out.part, Part::ScriptMod(_)) || out.version == crate::VERSION);
-    all
+    Ok(all)
 }
 
 fn store(data_dir: &Path, all: &[LeftOut]) -> Result<()> {
@@ -171,14 +171,14 @@ fn store(data_dir: &Path, all: &[LeftOut]) -> Result<()> {
 
 /// What the settings ask for and the server goes without.
 pub fn list(data_dir: &Path, settings: &Settings) -> Vec<LeftOut> {
-    let mut all = stored(data_dir);
+    let mut all = stored(data_dir).unwrap_or_default();
     all.retain(|out| out.part.wanted(settings));
     all
 }
 
 /// Returns false if it was left out before: then that is no way out.
 pub fn add(data_dir: &Path, part: &Part, why: &str, cause: Cause) -> Result<bool> {
-    let mut all = stored(data_dir);
+    let mut all = stored(data_dir)?;
     if all.iter().any(|out| out.part == *part) {
         return Ok(false);
     }
@@ -189,7 +189,7 @@ pub fn add(data_dir: &Path, part: &Part, why: &str, cause: Cause) -> Result<bool
 /// It crashes without them too: they are not to blame. Returns whether there
 /// were any.
 pub fn clear_of_suspicion(data_dir: &Path) -> Result<bool> {
-    let before = stored(data_dir);
+    let before = stored(data_dir)?;
     let mut all = before.clone();
     all.retain(|out| out.cause != Cause::Suspicion);
     if all == before {
@@ -205,7 +205,7 @@ pub fn use_all_again(data_dir: &Path) -> Result<()> {
 
 /// The same for script mods that are new, gone or switched off.
 pub fn forget_mods(data_dir: &Path, which: impl Fn(&str) -> bool) -> Result<()> {
-    let before = stored(data_dir);
+    let before = stored(data_dir)?;
     let mut all = before.clone();
     all.retain(|out| !matches!(&out.part, Part::ScriptMod(name) if which(name)));
     if all == before {
@@ -285,7 +285,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let old = format!(r#"[{{"part":"Rules","why":"x","version":"{}"}}]"#, crate::VERSION);
         fs::write(file(tmp.path()), old).unwrap();
-        assert_eq!(stored(tmp.path())[0].cause, Cause::Mistake);
+        assert_eq!(stored(tmp.path()).unwrap()[0].cause, Cause::Mistake);
     }
 
     #[test]

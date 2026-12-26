@@ -20,6 +20,8 @@ use std::path::{Component, Path, PathBuf};
 /// More than that is no collection of scripts, or a damaged archive.
 const MAX_FILES: usize = 300;
 const MAX_FILE: u64 = 4 * 1024 * 1024;
+/// All files of one script mod together, unpacked. Real ones have less than one.
+const MAX_ALL: u64 = 32 * 1024 * 1024;
 
 /// Which files of the server folder are ours, and from which mod.
 const PLACED_REL: &str = r"boiii\servermaker_script_mods.json";
@@ -323,11 +325,14 @@ pub fn conflicts(mods: &[ScriptMod], settings: &Settings) -> Vec<String> {
 pub fn import(data_dir: &Path, source: &Path) -> Result<String> {
     let files = if source.is_dir() {
         let mut files = Vec::new();
+        let mut all = 0;
         for path in files_below(source) {
             let size = io_ctx(fs::metadata(&path), "read", &path)?.len();
             let rel = path.strip_prefix(source).unwrap_or(&path).to_path_buf();
             if place_of(&rel).is_some() {
                 check_size(&rel, size)?;
+                all += size;
+                check_all(all)?;
                 files.push((rel, io_ctx(fs::read(&path), "read", &path)?));
             }
         }
@@ -352,11 +357,22 @@ fn check_size(rel: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
+fn check_all(size: u64) -> Result<()> {
+    if size > MAX_ALL {
+        return Err(Error::Other(format!(
+            "Its scripts are larger than {} together: that is no script mod, or the archive is damaged.",
+            fsutil::size_text(MAX_ALL)
+        )));
+    }
+    Ok(())
+}
+
 fn scripts_of_zip(source: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let broken = |e: zip::result::ZipError| Error::Other(format!("{}: {e}", source.display()));
     let mut archive =
         zip::ZipArchive::new(io_ctx(fs::File::open(source), "open", source)?).map_err(broken)?;
     let mut files = Vec::new();
+    let mut all = 0;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(broken)?;
         let Some(rel) = entry.enclosed_name() else { continue };
@@ -367,6 +383,8 @@ fn scripts_of_zip(source: &Path) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         // The size an archive names may be wrong: count what really comes.
         io_ctx(entry.take(MAX_FILE + 1).read_to_end(&mut bytes), "read", source)?;
         check_size(&rel, bytes.len() as u64)?;
+        all += bytes.len() as u64;
+        check_all(all)?;
         files.push((rel, bytes));
         if files.len() > MAX_FILES {
             break;
@@ -475,7 +493,7 @@ pub fn install(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
     let mut on = env.settings.script_mods.clone();
     on.retain(|name| !left_out.iter().any(|out| out.part == Part::ScriptMod(name.clone())));
     let list_file = env.server_dir.join(PLACED_REL);
-    let before: BTreeMap<String, String> = fsutil::load_json(&list_file);
+    let before: BTreeMap<String, String> = fsutil::load_to_change(&list_file)?;
     if on.is_empty() && before.is_empty() {
         return Ok(());
     }
@@ -485,6 +503,7 @@ pub fn install(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
     }
     let boiii = env.server_dir.join("boiii");
     let mut placed: BTreeMap<String, String> = BTreeMap::new();
+    let mut copies = Vec::new();
     for m in library.iter().filter(|m| on.contains(&m.name)) {
         for path in files_below(&m.folder) {
             let Some(rel) = path.strip_prefix(&m.folder).ok().and_then(place_of) else { continue };
@@ -493,7 +512,9 @@ pub fn install(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
                 log(&format!("{first} and {} both bring {rel}; the one of {first} is used.", m.name));
                 continue;
             }
-            if to.exists() && !before.contains_key(&rel) {
+            // The same content is ours too: a start that was cut off left it there.
+            let by_hand = || !before.contains_key(&rel) && !fsutil::files_equal(&path, &to).unwrap_or(false);
+            if to.exists() && by_hand() {
                 log(&format!(
                     "{} was put there by hand and stays; {} runs without its own.",
                     to.display(),
@@ -501,12 +522,25 @@ pub fn install(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
                 ));
                 continue;
             }
-            if let Some(parent) = to.parent() {
-                io_ctx(fs::create_dir_all(parent), "create", parent)?;
-            }
-            io_ctx(fs::copy(&path, &to), "write", &to)?;
+            copies.push((path, to));
             placed.insert(rel, m.name.clone());
         }
+    }
+    if !copies.is_empty() {
+        // The list goes first: if this is cut off, the files are still known as
+        // ours, and can be taken out again.
+        let mut ours = before.clone();
+        ours.extend(placed.clone());
+        io_ctx(fs::create_dir_all(&boiii), "create", &boiii)?;
+        fsutil::write_whole(&list_file, &serde_json::to_string_pretty(&ours)?)?;
+    }
+    for (path, to) in copies {
+        if let Some(parent) = to.parent() {
+            io_ctx(fs::create_dir_all(parent), "create", parent)?;
+        }
+        io_ctx(fs::copy(&path, &to), "write", &to)?;
+    }
+    for m in library.iter().filter(|m| on.contains(&m.name)) {
         log(&format!("Script mod in place: {}", m.name));
         for file in missing(m, &library, &env.settings, &env.server_dir) {
             log(&format!("WARNING: {}: {file}", m.name));
@@ -670,6 +704,58 @@ mod tests {
         remove(&data, "Better box").unwrap();
         assert_eq!(list(&data).len(), 2);
         assert!(remove(&data, r"..\data").is_err());
+    }
+
+    #[test]
+    fn a_script_mod_whose_install_was_cut_off_can_be_switched_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, server) = (tmp.path().join("data"), tmp.path().join("server"));
+        let source = tmp.path().join("pack");
+        for name in ["a.gsc", "b.gsc", "c.gsc"] {
+            write(&source.join(name), name);
+        }
+        import(&data, &source).unwrap();
+        let mut env = Env::new(Settings::default(), data, Vec::new());
+        env.server_dir = server.clone();
+        env.settings.script_mods = vec!["pack".into()];
+        let zm = server.join("boiii").join("custom_scripts").join("zm");
+        // An older version copied one file and got no further.
+        write(&zm.join("a.gsc"), "a.gsc");
+        // This one gets no further than the second: a folder is in the way.
+        fs::create_dir_all(zm.join("b.gsc").join("x")).unwrap();
+        fs::create_dir_all(zm.join("c.gsc").join("x")).unwrap();
+        let listed: BTreeMap<String, String> =
+            [("custom_scripts/zm/b.gsc", "pack"), ("custom_scripts/zm/c.gsc", "pack")]
+                .map(|(file, name)| (file.to_string(), name.to_string()))
+                .into();
+        write(&server.join(PLACED_REL), &serde_json::to_string(&listed).unwrap());
+        assert!(install(&env, &|_| {}).is_err());
+        assert!(placed_by_hand(&server).is_empty(), "{:?}", placed_by_hand(&server));
+
+        fs::remove_dir_all(zm.join("b.gsc")).unwrap();
+        fs::remove_dir_all(zm.join("c.gsc")).unwrap();
+        env.settings.script_mods.clear();
+        install(&env, &|_| {}).unwrap();
+        assert!(!zm.exists() && !server.join(PLACED_REL).exists());
+    }
+
+    #[test]
+    fn an_archive_that_grows_without_end_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("bomb.zip");
+        let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let options =
+            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let zeros = vec![b' '; MAX_FILE as usize];
+        for i in 0..=MAX_ALL / MAX_FILE {
+            w.start_file(format!("{i}.gsc"), options).unwrap();
+            w.write_all(&zeros).unwrap();
+        }
+        w.finish().unwrap();
+        assert!(fs::metadata(&archive).unwrap().len() < 1_000_000);
+        let error = import(tmp.path(), &archive).unwrap_err().to_string();
+        assert!(error.contains("32 MB"), "{error}");
+        assert!(list(tmp.path()).is_empty());
     }
 
     #[test]

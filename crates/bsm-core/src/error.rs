@@ -12,6 +12,8 @@ pub enum Error {
     NeedClient(String),
     /// An antivirus program has blocked or removed a file.
     Blocked(String),
+    /// The server's program ran and was gone again within seconds.
+    Exited(String),
     Other(String),
 }
 
@@ -30,6 +32,7 @@ impl fmt::Display for Error {
             | Error::NeedGame(m)
             | Error::NeedClient(m)
             | Error::Blocked(m)
+            | Error::Exited(m)
             | Error::Other(m) => f.write_str(m),
         }
     }
@@ -49,10 +52,46 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-/// Adds the path to an I/O error, which otherwise only says "Access is denied".
+/// What the user can do about an error of Windows.
+fn next_step(e: &std::io::Error) -> &'static str {
+    match e.raw_os_error() {
+        // Access denied, and in use by another program.
+        Some(5 | 32) => {
+            " Close programs that use this file (the server or an antivirus program, for example), then try again."
+        }
+        Some(39 | 112) => " The drive is full. Make room, then try again.",
+        _ => "",
+    }
+}
+
+/// Adds the path to an I/O error, which otherwise only says "Access is
+/// denied", and what to do about it.
 pub fn io_ctx<T>(r: std::io::Result<T>, what: &str, path: &std::path::Path) -> Result<T> {
     r.map_err(|e| match crate::antivirus::is_behind(&e) {
         true => crate::antivirus::blocked(path),
-        false => Error::Other(format!("{what} {}: {e}", path.display())),
+        false => Error::Other(format!("{what} {}: {e}{}", path.display(), next_step(&e))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_of_windows_says_what_to_do_next() {
+        let told = |code| {
+            let failed: std::io::Result<()> = Err(std::io::Error::from_raw_os_error(code));
+            io_ctx(failed, "write", std::path::Path::new(r"C:\data\settings.json")).unwrap_err().to_string()
+        };
+        for code in [5, 32] {
+            assert!(told(code).starts_with(r"write C:\data\settings.json: "), "{}", told(code));
+            assert!(told(code).ends_with(
+                " Close programs that use this file (the server or an antivirus program, for example), then try again."
+            ));
+        }
+        for code in [39, 112] {
+            assert!(told(code).ends_with(" The drive is full. Make room, then try again."), "{}", told(code));
+        }
+        assert!(told(3).ends_with("(os error 3)"), "{}", told(3));
+    }
 }

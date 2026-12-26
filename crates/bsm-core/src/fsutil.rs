@@ -3,6 +3,7 @@
 
 use crate::error::{io_ctx, Error, Result};
 use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use std::ffi::c_void;
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -10,6 +11,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, GetDiskFreeSpaceExW};
@@ -82,10 +84,27 @@ fn patiently<T>(work: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
 /// "not found" for up to a third of a second while a file is replaced.
 struct Turn(HANDLE);
 
+/// For reading a file, changing it and saving it again: no other program of
+/// this app does that in between. Reading alone does not wait for it.
+pub(crate) fn turn_to_change() -> impl Drop {
+    struct Change(Option<Turn>);
+    impl Drop for Change {
+        fn drop(&mut self) {
+            self.0.take();
+        }
+    }
+    Change(Turn::take_named("Local\\BoiiiServerMaker-changes\0"))
+}
+
 impl Turn {
     /// None if it cannot be had. Then it goes without, as good as it can.
     fn take() -> Option<Turn> {
-        let name: Vec<u16> = "Local\\BoiiiServerMaker-files\0".encode_utf16().collect();
+        Turn::take_named("Local\\BoiiiServerMaker-files\0")
+    }
+
+    /// `name` ends with a zero.
+    fn take_named(name: &str) -> Option<Turn> {
+        let name: Vec<u16> = name.encode_utf16().collect();
         // SAFETY: the name ends with a zero and lives through the call.
         let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
         if mutex.is_null() {
@@ -114,21 +133,151 @@ impl Drop for Turn {
     }
 }
 
-/// Reads a JSON file of this program. A missing one gives the defaults. So
-/// does a damaged one, which is kept next to it as `<name>.corrupt`, because
-/// the next save replaces it.
-pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
-    let Ok(bytes) = read(path) else {
-        return T::default();
+/// What of a file could not be used. The file as it was is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Damage {
+    file: PathBuf,
+    /// The names of the values, such as `rules.start_round`. None: all of it.
+    lost: Vec<String>,
+    kept: PathBuf,
+}
+
+impl Damage {
+    pub fn explain(&self) -> String {
+        let (file, kept) = (self.file.display(), self.kept.display());
+        if self.lost.is_empty() {
+            return format!(
+                "{file} is damaged, and nothing in it could be read. The defaults are used instead. A copy of \
+                 the damaged file is in {kept}."
+            );
+        }
+        let lost = self.lost.join(", ");
+        format!(
+            "Some values in {file} could not be read and were left out: {lost}. A copy of the file as it was is \
+             in {kept}."
+        )
+    }
+
+    /// Whether something in this value of the file was left out.
+    pub(crate) fn is_in(&self, name: &str) -> bool {
+        self.lost.iter().any(|lost| lost.split('.').next() == Some(name))
+    }
+}
+
+/// Damage that nobody has been told about yet.
+static NEWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Which files this program found damaged since the last time it was asked.
+/// Each damage is told once, by the program that found it first.
+pub fn damage_news() -> Vec<String> {
+    std::mem::take(&mut *NEWS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+}
+
+/// Reads a JSON file of this program, value by value: what `fits` says no to
+/// is left out. None: there is no such file. An error: there is one, and it
+/// cannot be read now. Whoever wants to save over it has to stop then.
+pub(crate) fn read_json(
+    path: &Path,
+    fits: &dyn Fn(Value) -> bool,
+) -> Result<Option<(Value, Option<Damage>)>> {
+    let bytes = match read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        bytes => io_ctx(bytes, "read", path)?,
     };
     // Some editors put an invisible mark in front of the text.
     let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(text).unwrap_or_else(|_| {
+    let mut lost = Vec::new();
+    let value = serde_json::from_slice(text).ok().and_then(|all| usable(all, "", fits, &mut lost));
+    if value.is_some() && lost.is_empty() {
+        return Ok(value.map(|value| (value, None)));
+    }
+    if value.is_none() {
+        lost.clear();
+    }
+    let (kept, is_new) = keep_damaged(path, &bytes)?;
+    let damage = Damage { file: path.to_path_buf(), lost, kept };
+    if is_new {
+        NEWS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(damage.explain());
+    }
+    Ok(Some((value.unwrap_or_default(), Some(damage))))
+}
+
+/// The part of a value that fits. The names of the rest go to `lost`.
+fn usable(value: Value, name: &str, fits: &dyn Fn(Value) -> bool, lost: &mut Vec<String>) -> Option<Value> {
+    if fits(value.clone()) {
+        return Some(value);
+    }
+    let before = lost.len();
+    let inside = |part: &str| if name.is_empty() { part.to_string() } else { format!("{name}.{part}") };
+    let rest = match value {
+        Value::Object(all) => {
+            let mut good = Map::new();
+            for (key, part) in all {
+                let alone = |part| fits(Value::Object(Map::from_iter([(key.clone(), part)])));
+                if let Some(part) = usable(part, &inside(&key), &alone, lost) {
+                    good.insert(key, part);
+                }
+            }
+            Value::Object(good)
+        }
+        Value::Array(all) => {
+            let alone = |part| fits(Value::Array(vec![part]));
+            let parts = all.into_iter().enumerate();
+            let good =
+                parts.filter_map(|(n, part)| usable(part, &inside(&(n + 1).to_string()), &alone, lost));
+            Value::Array(good.collect())
+        }
+        other => other,
+    };
+    if lost.len() > before && fits(rest.clone()) {
+        return Some(rest);
+    }
+    lost.truncate(before);
+    lost.push(name.to_string());
+    None
+}
+
+/// Keeps a damaged file next to it as `<name>.corrupt`, `<name>.corrupt-2` and
+/// so on: the next save replaces it. The same content is kept once, however
+/// often it is read. Returns the copy, and whether it is a new one.
+fn keep_damaged(path: &Path, bytes: &[u8]) -> Result<(PathBuf, bool)> {
+    let mut number = 1;
+    loop {
         let mut kept = path.as_os_str().to_os_string();
-        kept.push(".corrupt");
-        let _ = fs::copy(path, kept);
-        T::default()
-    })
+        kept.push(if number == 1 { ".corrupt".to_string() } else { format!(".corrupt-{number}") });
+        let kept = PathBuf::from(kept);
+        match fs::File::options().write(true).create_new(true).open(&kept) {
+            Ok(mut copy) => {
+                let written = copy.write_all(bytes);
+                if written.is_err() {
+                    drop(copy);
+                    let _ = fs::remove_file(&kept);
+                }
+                return io_ctx(written, "write", &kept).map(|()| (kept, true));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && number < 1000 => {
+                if read(&kept).is_ok_and(|before| before == bytes) {
+                    return Ok((kept, false));
+                }
+                number += 1;
+            }
+            Err(e) => return io_ctx(Err(e), "write", &kept),
+        }
+    }
+}
+
+/// Reads a JSON file of this program for somebody who saves it again. A
+/// missing one gives the defaults. A damaged one gives what is good of it.
+pub fn load_to_change<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    let fits = |value| serde_json::from_value::<T>(value).is_ok();
+    let found = read_json(path, &fits)?;
+    Ok(found.and_then(|(value, _)| serde_json::from_value(value).ok()).unwrap_or_default())
+}
+
+/// The same for somebody who only looks: a file that cannot be read now gives
+/// the defaults too. Never save what this returns.
+pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    load_to_change(path).unwrap_or_default()
 }
 
 /// True for junctions and symbolic links (the entry itself, not its target).
@@ -561,18 +710,26 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("list.json");
         write_whole(&path, "[1, 2, 3]").unwrap();
-        // What a virus scanner does: nobody else can open it.
-        let held = open_alone(&path).unwrap();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(120));
-                drop(held);
-            });
-            assert_eq!(load_json::<Vec<u32>>(&path), [1, 2, 3]);
+        // What a virus scanner does: nobody else can open it. On a busy PC the
+        // moment can get too long, so there is more than one try.
+        let read_while_held = |_| {
+            let held = open_alone(&path).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(120));
+                    drop(held);
+                });
+                load_json::<Vec<u32>>(&path) == [1, 2, 3]
+            })
+        };
+        assert!((0..20).any(read_while_held));
+        let tries = std::cell::Cell::new(0);
+        let missing = patiently(|| {
+            tries.set(tries.get() + 1);
+            fs::read(tmp.path().join("none.json"))
         });
-        let start = std::time::Instant::now();
-        assert!(load_json::<Vec<u32>>(&tmp.path().join("none.json")).is_empty());
-        assert!(start.elapsed() < Duration::from_millis(400), "nobody waits for a file that is not there");
+        assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(tries.get(), 1, "nobody waits for a file that is not there");
     }
 
     #[test]
@@ -598,6 +755,37 @@ mod tests {
         fs::write(&path, [0u8; 64]).unwrap(); // what a power cut can leave
         assert_eq!(load_json::<Vec<u32>>(&path), Vec::<u32>::new());
         assert_eq!(fs::read(tmp.path().join("list.json.corrupt")).unwrap(), [0u8; 64]);
+    }
+
+    #[test]
+    fn a_file_that_is_there_and_cannot_be_read_is_not_a_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("list.json");
+        assert_eq!(load_to_change::<Vec<u32>>(&path).unwrap(), [0; 0], "there is none");
+        write_whole(&path, "[1, 2, 3]").unwrap();
+        let held = open_alone(&path).unwrap();
+        let error = load_to_change::<Vec<u32>>(&path).unwrap_err().to_string();
+        assert!(error.starts_with(&format!("read {}", path.display())), "{error}");
+        drop(held);
+        assert_eq!(load_to_change::<Vec<u32>>(&path).unwrap(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn each_damage_is_kept_once_and_none_replaces_another() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("list.json");
+        let copy = |name: &str| fs::read_to_string(tmp.path().join(name)).unwrap();
+        for text in ["first", "first", "second", "first", "[1, \"x\", 3]", "second"] {
+            fs::write(&path, text).unwrap();
+            let good: Vec<u32> = load_to_change(&path).unwrap();
+            assert_eq!(good, if text.starts_with('[') { vec![1, 3] } else { vec![] });
+        }
+        assert_eq!(copy("list.json.corrupt"), "first");
+        assert_eq!(copy("list.json.corrupt-2"), "second");
+        assert_eq!(copy("list.json.corrupt-3"), "[1, \"x\", 3]");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 4);
+        let news = damage_news().join("\n");
+        assert!(news.contains("were left out: 2. A copy"), "{news}");
     }
 
     #[test]

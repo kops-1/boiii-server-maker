@@ -1,5 +1,5 @@
 //! Asks the home router to send players on the internet to this PC (port
-//! mapping with UPnP or NAT-PMP), and to stop doing so.
+//! mapping with UPnP, NAT-PMP or PCP), and to stop doing so.
 //!
 //! Only used by "Go public" (see [`crate::public`]). Everything here talks to
 //! the router on the local network, never to the internet.
@@ -28,11 +28,14 @@ pub enum Way {
     #[default]
     Upnp,
     NatPmp,
+    /// Keep the original MAP nonce across renewal, app handoff and removal.
+    Pcp([u8; 12]),
 }
 
 enum Line {
     Upnp(Box<Gateway>),
     NatPmp(NatPmp),
+    Pcp(crate::pcp::Pcp),
 }
 
 /// A router that accepts port requests.
@@ -71,7 +74,12 @@ pub fn is_internet_address(ip: Ipv4Addr) -> bool {
 fn stand_in(way: Way) -> Option<Option<SocketAddr>> {
     let address = |name: &str| std::env::var(name).ok().and_then(|a| a.parse().ok());
     let (upnp, natpmp) = (address("BSM_UPNP_ADDRESS"), address("BSM_NATPMP_ADDRESS"));
-    (upnp.is_some() || natpmp.is_some()).then_some(if way == Way::Upnp { upnp } else { natpmp })
+    let pcp = address("BSM_PCP_ADDRESS");
+    (upnp.is_some() || natpmp.is_some() || pcp.is_some()).then_some(match way {
+        Way::Upnp => upnp,
+        Way::NatPmp => natpmp,
+        Way::Pcp(_) => pcp,
+    })
 }
 
 /// True during a trial with a stand-in router: nothing real may change then.
@@ -92,6 +100,14 @@ impl Router {
     pub fn find_by(way: Way) -> Option<Router> {
         match (way, stand_in(way)) {
             (_, Some(None)) => None,
+            (Way::Pcp(nonce), target) => {
+                let (local_ip, gateway) = match target {
+                    Some(Some(addr)) => (Ipv4Addr::LOCALHOST, addr),
+                    _ => (net::default_local_ip()?, (net::default_gateway()?, 5351).into()),
+                };
+                let line = crate::pcp::Pcp::at(local_ip, gateway, nonce)?;
+                Some(Router { line: Line::Pcp(line), local_ip })
+            }
             (Way::Upnp, Some(target)) => Router::find_from(Ipv4Addr::LOCALHOST, target, SEARCH_TIME),
             (Way::Upnp, None) => Router::find_upnp(),
             (Way::NatPmp, Some(Some(target))) => Router::find_natpmp_at(target),
@@ -142,6 +158,7 @@ impl Router {
 
     pub fn way(&self) -> Way {
         match self.line {
+            Line::Pcp(ref pcp) => Way::Pcp(pcp.nonce),
             Line::Upnp(_) => Way::Upnp,
             Line::NatPmp(_) => Way::NatPmp,
         }
@@ -152,6 +169,7 @@ impl Router {
     pub fn outside_address(&self) -> Option<Ipv4Addr> {
         let gateway = match &self.line {
             Line::Upnp(gateway) => gateway,
+            Line::Pcp(router) => return router.outside.get(),
             Line::NatPmp(router) => return router.outside_address(),
         };
         match gateway.get_external_ip().ok()? {
@@ -166,6 +184,7 @@ impl Router {
     pub fn open(&self, port: u16, first: u16) -> Result<OpenPort, String> {
         let gateway = match &self.line {
             Line::Upnp(gateway) => gateway,
+            Line::Pcp(router) => return router.open(port, first),
             Line::NatPmp(router) => {
                 let (external, lease) = router.open(port, first, LEASE_SECONDS).map_err(why)?;
                 return Ok(OpenPort { external, lease });
@@ -204,6 +223,7 @@ impl Router {
     pub fn close(&self, external: u16, port: u16) -> Result<(), String> {
         let gateway = match &self.line {
             Line::Upnp(gateway) => gateway,
+            Line::Pcp(router) => return router.close(port, external),
             Line::NatPmp(router) => return router.close(port).map_err(why),
         };
         match gateway.remove_port(UDP, external) {
@@ -220,179 +240,16 @@ fn why(failure: Failure) -> String {
     }
 }
 
-/// A stand-in for a home router, on this PC, for tests.
 #[cfg(test)]
-pub(crate) mod fake {
-    use super::*;
-    use std::collections::BTreeMap;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, UdpSocket};
-    use std::sync::{Arc, Mutex};
+pub(crate) mod fake;
 
-    #[derive(Default)]
-    pub struct Behaviour {
-        /// Address on the internet side.
-        pub outside: String,
-        /// Answers error 725 to a mapping with an end time.
-        pub permanent_only: bool,
-        /// External ports that belong to another device.
-        pub taken: Vec<u16>,
-        /// Refuses every request with this UPnP error code.
-        pub refuse: Option<u16>,
-    }
-
-    /// External port -> (address, port, lease) of the mappings it has.
-    pub type Mappings = Arc<Mutex<BTreeMap<u16, (String, u16, u32)>>>;
-
-    pub struct FakeRouter {
-        pub mappings: Mappings,
-        search: SocketAddr,
-    }
-
-    const SERVICE: &str = "urn:schemas-upnp-org:service:WANIPConnection:1";
-
-    fn tag(body: &str, name: &str) -> String {
-        let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-        let from = body.find(&open).map(|i| i + open.len());
-        let text = from.and_then(|f| body[f..].find(&close).map(|e| body[f..f + e].to_string()));
-        text.unwrap_or_default()
-    }
-
-    fn action_xml(name: &str, arguments: &[&str]) -> String {
-        let list: String = arguments
-            .iter()
-            .map(|a| format!("<argument><name>{a}</name><direction>in</direction></argument>"))
-            .collect();
-        format!("<action><name>{name}</name><argumentList>{list}</argumentList></action>")
-    }
-
-    fn soap(status: &str, inner: &str) -> (String, String) {
-        let xml = format!(
-            "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>{inner}</s:Body></s:Envelope>"
-        );
-        (status.into(), xml)
-    }
-
-    fn fault(code: u16) -> (String, String) {
-        soap(
-            "500 Internal Server Error",
-            &format!("<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>{code}</errorCode><errorDescription>no</errorDescription></UPnPError></detail></s:Fault>"),
-        )
-    }
-
-    fn answer(request: &str, how: &Behaviour, mappings: &Mappings) -> (String, String) {
-        if request.starts_with("GET /desc.xml") {
-            let xml = format!("<?xml version=\"1.0\"?><root xmlns=\"urn:schemas-upnp-org:device-1-0\"><device><deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType><serviceList><service><serviceType>{SERVICE}</serviceType><serviceId>x</serviceId><controlURL>/control</controlURL><eventSubURL>/event</eventSubURL><SCPDURL>/scpd.xml</SCPDURL></service></serviceList></device></root>");
-            return ("200 OK".into(), xml);
-        }
-        if request.starts_with("GET /scpd.xml") {
-            let add = action_xml(
-                "AddPortMapping",
-                &[
-                    "NewRemoteHost",
-                    "NewExternalPort",
-                    "NewProtocol",
-                    "NewInternalPort",
-                    "NewInternalClient",
-                    "NewEnabled",
-                    "NewPortMappingDescription",
-                    "NewLeaseDuration",
-                ],
-            );
-            let delete =
-                action_xml("DeletePortMapping", &["NewRemoteHost", "NewExternalPort", "NewProtocol"]);
-            let ip = action_xml("GetExternalIPAddress", &[]);
-            let xml = format!("<?xml version=\"1.0\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\"><actionList>{add}{delete}{ip}</actionList></scpd>");
-            return ("200 OK".into(), xml);
-        }
-        let reply = |action: &str, inner: &str| {
-            soap("200 OK", &format!("<u:{action}Response xmlns:u=\"{SERVICE}\">{inner}</u:{action}Response>"))
-        };
-        if request.contains("#GetExternalIPAddress") {
-            let inner = format!("<NewExternalIPAddress>{}</NewExternalIPAddress>", how.outside);
-            return reply("GetExternalIPAddress", &inner);
-        }
-        if let Some(code) = how.refuse {
-            return fault(code);
-        }
-        assert_eq!(tag(request, "NewProtocol"), "UDP");
-        let external: u16 = tag(request, "NewExternalPort").parse().unwrap();
-        if request.contains("#AddPortMapping") {
-            let lease: u32 = tag(request, "NewLeaseDuration").parse().unwrap();
-            if how.taken.contains(&external) {
-                return fault(718);
-            }
-            if how.permanent_only && lease != 0 {
-                return fault(725);
-            }
-            let port = tag(request, "NewInternalPort").parse().unwrap();
-            mappings.lock().unwrap().insert(external, (tag(request, "NewInternalClient"), port, lease));
-            return reply("AddPortMapping", "");
-        }
-        match mappings.lock().unwrap().remove(&external) {
-            Some(_) => reply("DeletePortMapping", ""),
-            None => fault(714),
-        }
-    }
-
-    /// Reads one request, headers and body.
-    fn read_request(stream: &mut std::net::TcpStream) -> String {
-        let mut data = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = stream.read(&mut buf).unwrap_or(0);
-            data.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&data).to_string();
-            if n == 0 {
-                return text;
-            }
-            let Some(end) = text.find("\r\n\r\n") else { continue };
-            let length = text[..end]
-                .lines()
-                .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
-            if data.len() >= end + 4 + length {
-                return text;
-            }
-        }
-    }
-
-    impl FakeRouter {
-        pub fn start(how: Behaviour) -> FakeRouter {
-            let mappings = Mappings::default();
-            let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let http_port = http.local_addr().unwrap().port();
-            let ssdp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let search = ssdp.local_addr().unwrap();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 2048];
-                while let Ok((_, from)) = ssdp.recv_from(&mut buf) {
-                    let reply = format!("HTTP/1.1 200 OK\r\nST: {SERVICE}\r\nLOCATION: http://127.0.0.1:{http_port}/desc.xml\r\n\r\n");
-                    let _ = ssdp.send_to(reply.as_bytes(), from);
-                }
-            });
-            let table = mappings.clone();
-            std::thread::spawn(move || {
-                for stream in http.incoming() {
-                    let Ok(mut stream) = stream else { continue };
-                    let request = read_request(&mut stream);
-                    let (status, body) = answer(&request, &how, &table);
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                }
-            });
-            FakeRouter { mappings, search }
-        }
-
-        /// The router as the program sees it.
-        pub fn find(&self) -> Router {
-            let time = Duration::from_secs(5);
-            Router::find_from(Ipv4Addr::LOCALHOST, Some(self.search), time).expect("the stand-in answers")
-        }
+#[cfg(test)]
+impl fake::FakeRouter {
+    /// The router as the program sees it.
+    pub fn find(&self) -> Router {
+        // Longer than a busy PC takes; there is always an answer.
+        let time = Duration::from_secs(30);
+        Router::find_from(Ipv4Addr::LOCALHOST, Some(self.search), time).expect("the stand-in answers")
     }
 }
 

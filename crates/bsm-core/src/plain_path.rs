@@ -10,9 +10,21 @@ use crate::{fsutil, paths};
 use sha1::{Digest, Sha1};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
 use windows_sys::Win32::Globalization::{GetACP, WideCharToMultiByte, WC_NO_BEST_FIT_CHARS};
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::{
+    EqualSid, GetTokenInformation, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
 
 /// Character sets that have every letter: UTF-8 and GB 18030.
@@ -62,6 +74,50 @@ fn links() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("ProgramData")?).join(crate::APP_NAME))
 }
 
+/// Whether a folder, or a link itself, belongs to this user or to Windows'
+/// administrators. Its owner can make it lead elsewhere at any time.
+fn is_ours(path: &Path) -> std::io::Result<bool> {
+    let file = std::fs::File::options()
+        .access_mode(READ_CONTROL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let (mut owner, mut descriptor, mut token) =
+        (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    // Room for a TOKEN_USER and the longest id (68 bytes), aligned for both.
+    let mut user = [0u64; 16];
+    let (room, mut used) = (std::mem::size_of_val(&user) as u32, 0);
+    let none = std::ptr::null_mut();
+    // SAFETY: the handles are open and all buffers outlive the calls. `owner`
+    // points into `descriptor`, which is freed after its last use.
+    unsafe {
+        let what = OWNER_SECURITY_INFORMATION;
+        let handle = file.as_raw_handle();
+        let error = GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            what,
+            &mut owner,
+            none,
+            none.cast(),
+            none.cast(),
+            &mut descriptor,
+        );
+        if error != 0 {
+            return Err(std::io::Error::from_raw_os_error(error as i32));
+        }
+        let known = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0
+            && GetTokenInformation(token, TokenUser, user.as_mut_ptr().cast(), room, &mut used) != 0;
+        let this_user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let ours = !owner.is_null()
+            && ((known && EqualSid(owner, this_user) != 0)
+                || IsWellKnownSid(owner, WinLocalSystemSid) != 0
+                || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0);
+        CloseHandle(token);
+        LocalFree(descriptor);
+        Ok(ours)
+    }
+}
+
 /// The same folder by a way that is `fine`: itself, or through a link in
 /// `links` to its last part that is not.
 fn way_to(folder: &Path, links: &Path, fine: impl Fn(&OsStr) -> bool) -> Result<PathBuf> {
@@ -76,7 +132,16 @@ fn way_to(folder: &Path, links: &Path, fine: impl Fn(&OsStr) -> bool) -> Result<
     let leads_there = |link: &Path| {
         fsutil::is_reparse_point(link)
             && fsutil::link_target(link).is_some_and(|to| paths::norm(&to) == paths::norm(&target))
+            && is_ours(link).unwrap_or(false)
     };
+    io_ctx(std::fs::create_dir_all(links), "create", links)?;
+    if !io_ctx(is_ours(links), "look at", links)? {
+        return Err(Error::Other(format!(
+            "The folder {} belongs to another account of this PC, which could make BOIII start something else. \
+             Ask an administrator of this PC to delete it, then try again.",
+            links.display()
+        )));
+    }
     if !leads_there(&link) {
         if fsutil::is_reparse_point(&link) {
             io_ctx(std::fs::remove_dir(&link), "replace the link", &link)?;
@@ -220,6 +285,23 @@ mod tests {
         remove_links_in(&links);
         assert!(!link.exists() && links.join("note.txt").is_file());
         assert!(server.join("boiii.exe").is_file(), "only the link is gone");
+    }
+
+    #[test]
+    fn links_in_a_folder_of_somebody_else_are_not_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(is_ours(tmp.path()).unwrap());
+        // It belongs to Windows' own installer, on every PC.
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert!(!is_ours(&windows).unwrap());
+        let server = tmp.path().join("игры");
+        fs::create_dir_all(&server).unwrap();
+        let error = Way::with(&server, None, Some(&windows), OsStr::is_ascii).unwrap_err().to_string();
+        assert!(error.contains("another account") && error.contains("delete it"), "{error}");
+        // A link counts itself, not what it leads to.
+        let link = tmp.path().join("link");
+        fsutil::make_junction(&windows, &link).unwrap();
+        assert!(is_ours(&link).unwrap());
     }
 
     #[test]

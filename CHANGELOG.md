@@ -2,8 +2,32 @@
 
 ## Unreleased
 
+**The short version**
+
+- **Friends can join when no port can be opened**, as on many 4G/5G connections: the server gets a friend code of its own, for BOIII's launcher. It costs nothing and needs no other program. Two very strict networks may still not reach each other.
+- **5 to 8 players, game rules, script mods, graphics and on-screen info**, all from the server: players install nothing.
+- **The server looks after itself**: back after a crash, a reboot, a broken script or a full disk, and it says in plain words when it cannot.
+- **Your settings, saves, bans and scores are kept**, also when another program holds their files.
+- **English and Arabic**, small screens, the keyboard and screen readers.
+
+**If you come from 0.51.0**: run the new Setup over the old version. Settings, saved games and the server folder stay. That version does not look for updates, so tell others who use it. BOIII now brings its own lobby script, and ours is removed from the server folder unless you changed it.
+
 **New**
 
+- **Simple view** opens with Host, Game rules, Friends, Scores and Setup. **Show all tools** restores the other pages and advanced controls. Whoever comes from an older version sees all of them. BSM remembers the view on this PC. Active rotations, saved presets and enabled mods remain accessible.
+- **Team updates** shows joins, downs and power-ups. **Bonus loot** doubles points and upgrades mystery box weapons. Each shortcut has a separate Undo for the current session.
+- **Survival HUD** adds health, timers and a round banner. **Perk Party** lets players buy every perk and keep their perks when downed. Both shortcuts are on Host under Game night and have independent Undo buttons.
+- **Undo map pick** reverses the last Surprise me choice, including the order of a rotation. Changing the map or editing the rotation manually clears that undo.
+- On **Host → Game night**, **Three-map tour** keeps the selected official map first and adds two other installed official maps. It leaves existing rotations alone. **Drop-in co-op** enables immediate late joins and catch-up points. Each button has its own Undo while its settings are unchanged.
+- **Shuffle mode** on Game rules picks a different Quick play mode. It skips Round 10 Rush when continuing a save. The six choices include Arms Race, Wonder Box and Sniper Night.
+- **Continue last game** on Host shows the newest playable save, its map, round and players. **Resume locally** backs up the slot and starts the server. The first player triggers loading. The same action is available as `bsm resume`.
+- **Surprise me** picks a different installed map. With a rotation it moves the starting point and keeps the cycle intact. Without one it uses official maps only.
+- **Team challenge** on Scores shows the last game's combined headshots toward 100 and the best round on that map.
+- Start restores a missing or empty `machinecfg/playlists.info` from the local Steam dedicated server when available.
+- **Quick play** in Game rules offers Box Party, Round 10 Rush and Roulette. Switch between them or undo the pick before starting. Selecting a save disables Round 10 Rush because the save supplies the round.
+- **Server alerts** flash the Windows taskbar when a managed server starts answering locally or BSM detects a map failure. Return to BSM to see the server name and status.
+- **Welcome messages** in Game rules and the HUD now have independent settings. An empty message in Game rules no longer clears the HUD greeting.
+- **Go public** in the main header asks Steam for missing files and continues when they arrive. On compatible gateways the app can request a direct UDP port using PCP, including on mobile data. The header checks BOIII's list. Without a port mapping, listed hosts try native heartbeats alongside a backup friend code. The Friends page reports public player connections separately from listing status. Public play on carrier networks still needs testing.
 - **5 to 8 players**, without a mod for anybody: a script on the server takes away the game's limit of four, finds a place to start for everybody, and shows the points of players 5 to 8. Host page, "Room for". The original maps are adapted where they count on four: the teleporter of Kino der Toten, Pack-a-Punch on Shangri-La, the lander of Ascension, and the fights and teleporters of the newer maps.
 - **Game rules** page, on the server only: weapon sets (assault rifles, snipers, lucky dip, roulette, gun game and others, all with the weapons of the map), what comes out of the mystery box and what it costs, no perk limit, the start round, a zombie counter, joining a running game at once, points for late players, chat commands (`!help`), a new game when everybody has left, removing players who are away, and a welcome text. Also `bsm rules`.
 - **Script mods**: take in `.gsc` files, folders or `.zip` archives, switch on as many as you like, and they run together. Players download nothing. The page names mods that change the same thing (also when this program's own scripts do), says when a file is missing that a script needs, and shows a mistake in a script with its line. Also `bsm scripts`.
@@ -54,6 +78,11 @@
 - Shortcuts: Ctrl+1 to Ctrl+9 for the pages, F5 looks for new maps and mods, Esc closes a question.
 - **Screen readers and the keyboard.** Every button, switch and input of the window has a name that Windows' Narrator and other screen readers can say, and a change of the server's state is announced. The Tab key reaches everything, shows where it is and scrolls along; Page Up and Page Down scroll the page.
 - **Copy problem report** on the Log page, and `bsm report`: what a bug report needs, without passwords, account names and internet addresses.
+- **The last game is kept when a new one starts.** The autosave of a new game soon wrote over the one of a long game. Now that one stays as "Before the last start" on the Host page, or `bsm start --continue before`.
+- **It asks before something is lost:** stopping or restarting while somebody plays, and deleting a saved game, a script mod or a preset.
+- **The licences of all software inside** come with the installer and the portable zip. The guides say what this program contacts on the internet, and when. Downloads can be checked with `SHA256SUMS.txt` and GitHub's proof of where they were built.
+
+- **The whole window is in Arabic**: questions, notices, hints and what a screen reader says too, with one word for each thing. Commands, paths and addresses read correctly: `!save 1` was shown the wrong way round.
 
 **Changed**
 
@@ -63,6 +92,17 @@
 
 **Safer**
 
+- **A password typed while the server runs counts before it goes public.** "Go public" opened the running server as it was, without that password, and put the password into the invite. Now it asks, and restarts the server first. The same goes for who may use the mod menu.
+- **`bsm` no longer saves over damaged settings.** The next command after a damaged file made a lost password permanent. Now only `bsm setup` saves then, and every other command says what is lost.
+- **Go public asks once more after the update**, also `bsm public` in a script without `--yes`: the approval now belongs to one server with its port, its list entry and its password.
+- **Your settings are not reset when their file cannot be read.** When an antivirus or backup program held the file, the defaults could be saved over it. Now the program says so, saves and starts nothing, and tries again. Bans, scores and the note about the router's port are safe in the same way.
+- **One wrong value no longer resets everything.** Only that value goes back to its default, and the program names it. A copy of the damaged file is kept. The server is not opened to the internet by itself after that, because its password may be among what was lost.
+- **An older version keeps the settings of a newer one** when it saves.
+- **Setup leaves your own files alone.** In a folder that had your own `README.txt`, for example, it replaced that file for good. Now it stops and says which file is in the way. It no longer moves a portable copy without its data.
+- **A player's name or message can no longer pass for a crash, a game error or a finished game.**
+- **A server that was closed stays closed**, also when the router was being asked for the port at that moment. A new address from the router is only used when it is confirmed.
+- "Copy problem report" also hides earlier passwords, what was typed into the console, and your Windows user name in the settings.
+- Script mods have a size limit, and BOIII is not started through a link folder of another Windows account.
 - **Only a public server is in BOIII's server list.** Before, every server was announced there from its start on, also one for your home network or behind a tunnel, together with your internet address. Now "Go public" announces it, right after the port is open, and "Close to the internet" ends that. The switch "Show in BOIII's server list" on the Friends page (`--listed off`) keeps a public server out of it. If you opened the port in your router by hand, see the next point.
 - **"I opened the port myself"** (Friends page, `--forwarded on`) is for a router without UPnP or NAT-PMP. Many routers do not let a PC try its own public address, so "Go public" could not see a port that you had forwarded, and said that the server was not public. With the switch on it asks the router nothing, gives you the invite, and follows your public address when the provider changes it.
 - **"Close to the internet" says what is still open:** a port that you opened in the router yourself, a tunnel, or a port that the router did not close. Before, it said that the server was closed.
@@ -80,6 +120,30 @@
 
 **Fixed**
 
+- **A saved game that another program holds is not taken for missing.** "Continue last game" could have gone on from an older one.
+- **A server that cannot be started again can be given up, and is not forgotten.** While it is tried again every few minutes, there is a Stop button, and closing the window asks whether to go on trying.
+- **Start with Windows waits for the settings** when an antivirus or backup program holds the file at that moment.
+- **"Continue from save" loads once.** Every later game on that server jumped back to the saved round, also after "Restart map" and "New game when everybody has left". It also keeps your map rotation now.
+- **The welcome message of the In-game page appears.** The welcome text of the game rules replaced it, usually with nothing.
+- **Players who come back late keep their saved points, weapons and perks**, also when the server saves or crashes before they are in. Leaving and joining again no longer gives the saved points a second time.
+- Weapon sets and the gun game go on after a saved game. `!give` no longer creates points. "May use this menu: OFF" holds when the player joins again. Two zombie counters no longer lie on top of each other. Low gravity ends with the map.
+- **A map that never comes up is given up.** The server was started again every 15 minutes for ever. Now it is tried a few times, and the log says what to do.
+- **A start that fails for a passing reason is tried again.** When the port was taken or the disk was full, the server was given up after a minute. Now it is tried every 10 minutes until it runs or you stop it.
+- **A server that crashes right after another window restarted it is started again.** If it was gone within two seconds, nobody took care of it.
+- **Pressing Start on a running server leaves it public.** It was closed to the internet, and then the start failed.
+- **A slow restart no longer ends the care for the server.** `bsm watch` and the background helper gave up while another window was still starting it.
+- **A new official map no longer needs a new setup.** Its files are copied from the game when the server starts.
+- **The server uses the current Workshop files after a move to a new drive.** Links to an old copy in another Steam library are made again. Your own folders and links stay.
+- **"Repair files" compares sound files too**, and sounds of your maps that come from another version of the game are replaced at the next start.
+- **Your own `servermaker_custom.cfg` is kept when it was saved as UTF-16.** It was replaced by an empty one. The checklist says how to save it so that BOIII can read it.
+- **`bsm rules` and `bsm scripts` work while the window is open.** The window wrote its own settings over theirs.
+- **The window fits on small screens.** On a laptop with large letters, its lower part was behind the taskbar.
+- **The Tab key reaches everything.** It got stuck on greyed-out fields. Fields have a border, and red and blue labels are brighter.
+- **"No response" at home names the Windows Firewall**, and the first start says what to choose when Windows asks.
+- Errors about files say what to do. Typing and sliders no longer wait for the disk, and the window says when your settings could not be saved.
+- A script mod whose installation was cut off can be switched off again. A very large Workshop picture no longer closes the window. Setup says first if Black Ops III is missing.
+- Uninstalling says when the server could not be stopped, and that the firewall rule stays.
+- The newest log is the newest, also after the PC's clock was set back.
 - **A Windows account with letters like Ш or ع.** BOIII cannot read a folder name with letters that are not in the PC's language for older programs, for example `C:\Users\Максим` on an English Windows, and the server folder is below that folder. The server ended at once, with nothing but an error number. BOIII is now started through a link with a plain name (in `C:\ProgramData\BoiiiServerMaker`), the game from "Play" and steamcmd too. Script mods with such file names no longer end the server either, and a script that you put there by hand is named.
 - **The game may be open before the server.** The game takes UDP port 27017 when it is free, and "Start server" then only said that the port is in use. So did every restart after a crash. Now each start uses the next free port, as "Go public" already did, says which program has the other one, and the invite, the router and the port box follow. With a tunnel, or a port that you opened in the router by hand, the server has to keep its port: there it says which program to close.
 - **The server is found when BOIII moves it.** If the game took the port while the server was still loading, BOIII quietly used the next one. This program went on asking the old port, where the game answered: it showed the state of your own game as that of the server, the invite led to it, and commands got no answer.

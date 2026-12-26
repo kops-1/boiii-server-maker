@@ -2,6 +2,7 @@
 //! Workshop mod the game can load.
 
 use crate::actions::Action;
+use crate::i18n::{name, tl, tlf};
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, App};
@@ -94,10 +95,20 @@ impl App {
         actions: &mut Vec<Action>,
     ) {
         inset(ui, |ui| {
-            ui.horizontal(|ui| {
+            let buttons = |ui: &mut egui::Ui| {
+                let remove = icon_button(ui, true, icons::DELETE, "Remove it from this program");
+                if named(remove, &tlf("Remove {} from this program", &[&m.name])).clicked() {
+                    actions.push(Action::RemoveScriptMod(m.name.clone()));
+                }
+                let folder = icon_button(ui, true, icons::FOLDER, "Open its folder");
+                if named(folder, &tlf("Open the folder of {}", &[&m.name])).clicked() {
+                    actions.push(Action::Open(m.folder.clone()));
+                }
+            };
+            split(ui, buttons, |ui| {
                 let before = self.settings.script_mods.contains(&m.name);
                 let mut on = before;
-                switch(ui, &mut on, &m.name);
+                switch(ui, &mut on, &name(&m.name));
                 if on != before {
                     self.settings.script_mods.retain(|name| *name != m.name);
                     if on {
@@ -108,28 +119,16 @@ impl App {
                         let _ = left_out::forget_mods(&paths::data_dir(), |name| name == m.name);
                     }
                 }
-                ui.label(RichText::new(&m.name).size(15.0).strong());
-                let count = match m.files.len() {
-                    1 => "1 script".to_string(),
-                    n => format!("{n} scripts"),
-                };
+                ui.label(RichText::new(line(&name(&short(&m.name)))).size(15.0).strong())
+                    .on_hover(&name(&m.name));
                 let what = if m.changes.is_empty() {
                     String::new()
                 } else {
-                    format!("\n\nTakes the place of:\n{}", m.changes.join("\n"))
+                    format!("\n\n{}\n{}", tl("Takes the place of:"), m.changes.join("\n"))
                 };
                 let details = format!("{}{what}", m.files.join("\n"));
-                ui.label(RichText::new(count).color(MUTED).size(13.5)).on_hover_text(details);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let remove = icon_button(ui, true, icons::DELETE, "Remove it from this program");
-                    if named(remove, &format!("Remove {} from this program", m.name)).clicked() {
-                        actions.push(Action::RemoveScriptMod(m.name.clone()));
-                    }
-                    let folder = icon_button(ui, true, icons::FOLDER, "Open its folder");
-                    if named(folder, &format!("Open the folder of {}", m.name)).clicked() {
-                        actions.push(Action::Open(m.folder.clone()));
-                    }
-                });
+                ui.label(RichText::new(line(&count(m.files.len(), "script"))).color(MUTED).size(13.5))
+                    .on_hover(&details);
             });
             if self.settings.script_mods.contains(&m.name) {
                 for file in script_mods::missing(m, all, &self.settings, &self.discovery.server_dir) {
@@ -152,20 +151,21 @@ impl App {
         }
         // The dots would be hard to see in the colour of the buttons.
         ui.visuals_mut().widgets.inactive.bg_fill = HIGHLIGHT;
-        if ui.radio(chosen.is_empty(), "No Workshop mod").clicked() {
+        if radio(ui, chosen.is_empty(), "No Workshop mod").clicked() {
             self.settings.mod_id.clear();
         }
         for Item { id, title, .. } in &mods {
-            ui.horizontal(|ui| {
-                if ui.radio(chosen == *id, title).clicked() {
+            let page = |ui: &mut egui::Ui| {
+                let page = icon_button(ui, true, icons::OPEN, "Its page in the Steam Workshop");
+                if named(page, &tlf("The page of {} in the Steam Workshop", &[title])).clicked() {
+                    actions.push(Action::OpenWorkshop(id.clone()));
+                }
+            };
+            split(ui, page, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                if radio(ui, chosen == *id, &name(title)).clicked() {
                     self.settings.mod_id = id.clone();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let page = icon_button(ui, true, icons::OPEN, "Its page in the Steam Workshop");
-                    if named(page, &format!("The page of {title} in the Steam Workshop")).clicked() {
-                        actions.push(Action::OpenWorkshop(id.clone()));
-                    }
-                });
             });
         }
         if mods.is_empty() && self.discovered {
@@ -177,6 +177,6 @@ impl App {
     pub(super) fn workshop_mod_title(&self) -> Option<String> {
         let id = &self.settings.mod_id;
         let found = self.discovery.mods.iter().find(|m| m.id == *id);
-        (!id.is_empty()).then(|| found.map_or_else(|| format!("{id} (not on this PC)"), |m| m.title.clone()))
+        (!id.is_empty()).then(|| found.map_or_else(|| tlf("{} (not on this PC)", &[id]), |m| m.title.clone()))
     }
 }

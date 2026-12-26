@@ -49,7 +49,7 @@ const SOON: Duration = Duration::from_millis(20);
 /// How long a new process may take to open its console.
 const OPENING: Duration = Duration::from_secs(10);
 /// How long a start may take: a virus scanner may look at the program first.
-const STARTING: Duration = Duration::from_secs(60);
+pub(super) const STARTING: Duration = Duration::from_secs(60);
 
 /// A server that was started a moment ago.
 pub(super) struct Started {
@@ -217,6 +217,8 @@ pub fn keep_output_if_asked() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [asked, log, dir, exe, arguments] = &args[..] {
         if asked == ASKED {
+            // The helper lies in the data folder, and lives as long as the server.
+            std::thread::spawn(|| crate::direct::follow(&crate::paths::exe_dir()));
             Order { log: Path::new(log), dir: Path::new(dir), exe: Path::new(exe), arguments, way: None }
                 .carry_out_and_listen();
             std::process::exit(0);
@@ -478,13 +480,29 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let log = tmp.path().join("server.log");
         let shell = crate::paths::system32().unwrap().join("cmd.exe");
+        // It goes on when the helper has kept up, however busy the PC is.
+        let wait = |text: &str, seen: &str| {
+            let look = format!("findstr /c:\"{text}\" \"{}\" >nul", log.display());
+            format!(
+                "(for /l %i in (1,1,60) do @if not defined {seen} \
+                 ({look} & if errorlevel 1 (ping -n 2 127.0.0.1 >nul) else set {seen}=1))"
+            )
+        };
+        let (wait_1, wait_2) = (wait("first", "SEEN_1"), wait("line 4000", "SEEN_2"));
+        let wait_3 = wait("line 8000", "SEEN_3");
+        // Many lines at a time: with one `echo` for each it takes minutes on a busy PC.
+        let lines = |from: u32| {
+            let file = tmp.path().join(format!("{from}.txt"));
+            let text: String = (from..from + 4000).map(|n| format!("line {n}\r\n")).collect();
+            fs::write(&file, text).unwrap();
+            format!("type \"{}\"", file.display())
+        };
+        let (lines_1, lines_2, lines_3) = (lines(1), lines(4001), lines(8001));
         // In the end more rows than the console has room for, and no line end.
         let long = "x".repeat(900);
         let line = format!(
-            "/c \"(echo first& ping -n 2 127.0.0.1 >nul& echo {long}& \
-             (for /l %i in (1,1,4000) do @echo line %i)& ping -n 2 127.0.0.1 >nul& \
-             (for /l %i in (4001,1,8000) do @echo line %i)& ping -n 2 127.0.0.1 >nul& \
-             (for /l %i in (8001,1,12000) do @echo line %i)& set /p=last words<nul)>con\""
+            "/c \"(echo first& {wait_1}& echo {long}& {lines_1}& {wait_2}& {lines_2}& {wait_3}& {lines_3}& \
+             set /p=last words<nul)>con\""
         );
         // Whatever output it is given, it opens the console, as BOIII does.
         let order =
@@ -495,8 +513,11 @@ mod tests {
         let text = fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[..2], ["first", &long], "{}", &text[..200.min(text.len())]);
-        assert_eq!((lines.len(), lines[lines.len() - 1]), (12_003, "last words"));
-        assert!(lines[2..12_002].iter().copied().eq((1..=12_000).map(|n| format!("line {n}"))));
+        for (at, n) in (1..=12_000).enumerate() {
+            let around = &lines[at..(at + 6).min(lines.len())];
+            assert_eq!(lines[at + 2], format!("line {n}"), "in {around:?}");
+        }
+        assert_eq!(lines[12_002..], ["last words"]);
     }
 
     #[test]

@@ -15,7 +15,8 @@
 
 extern crate native_windows_gui as nwg;
 
-use bsm_core::install::{self, Copy, Installed};
+use bsm_core::firewall::RULE_NAME;
+use bsm_core::install::{self, Copy, Installed, UNINSTALLER};
 use bsm_core::proc::ProcInfo;
 use bsm_core::server::{self, Env, State};
 use bsm_core::settings::Settings;
@@ -33,7 +34,8 @@ use winreg::RegKey;
 
 const MAIN_EXE: &str = "BoiiiServerMaker.exe";
 const CLASSIC_EXE: &str = "BoiiiServerMakerClassic.exe";
-const UNINSTALLER: &str = "uninstall.exe";
+/// Where this program is published, from `Cargo.toml`.
+const HOME: &str = env!("CARGO_PKG_REPOSITORY");
 /// How long an open window gets to close.
 const CLOSING: Duration = Duration::from_secs(6);
 /// How long Windows can hold on to the file of a program that was closed.
@@ -145,23 +147,22 @@ fn install(opts: &Options) -> Result<bool, String> {
     if dir.as_os_str().is_empty() || !dir.is_absolute() {
         return Err("Choose a full folder path, for example a folder on your desktop or in Documents.".into());
     }
+    if let Some(old) = &opts.moved_from {
+        install::can_move(&old.dir, dir).map_err(|e| e.to_string())?;
+    }
     let mut before = Installed::load(dir).unwrap_or_default();
     let mut open = before.open_programs(dir);
     if let Some(old) = &opts.moved_from {
         open.extend(old.installed.open_programs(&old.dir));
         before.shortcuts.extend(old.installed.shortcuts.iter().cloned());
     }
-    let files = install::replace_files(Cursor::new(payload), dir)
-        .map_err(|e| format!("{e}\r\n\r\nNothing was changed. Close {APP_TITLE} and try again."))?;
+    let files = install::replace_files(Cursor::new(payload), &me, dir)
+        .map_err(|e| format!("{e}\r\n\r\nNothing was changed."))?;
     for gone in before.files.iter().filter(|f| !files.contains(f)) {
         let _ = fs::remove_file(dir.join(gone));
     }
 
     let uninstaller = dir.join(UNINSTALLER);
-    if paths::norm(&me) != paths::norm(&uninstaller) {
-        bsm_core::fsutil::copy_file(&me, &uninstaller, &mut |_| {}).map_err(|e| e.to_string())?;
-    }
-
     let target = dir.join(MAIN_EXE);
     let mut links = Vec::new();
     for (wanted, link) in [(opts.start_menu, start_menu_link()), (opts.desktop, desktop_link())] {
@@ -193,13 +194,16 @@ fn install(opts: &Options) -> Result<bool, String> {
         let _ = key.set_value("DisplayIcon", &target.display().to_string());
         let _ = key.set_value("UninstallString", &format!("{} --uninstall", q(&uninstaller)));
         let _ = key.set_value("QuietUninstallString", &format!("{} --uninstall --silent", q(&uninstaller)));
+        let _ = key.set_value("URLInfoAbout", &HOME);
+        let _ = key.set_value("HelpLink", &format!("{HOME}#limitations-and-troubleshooting"));
         let _ = key.set_value("NoModify", &1u32);
         let _ = key.set_value("NoRepair", &1u32);
         let _ = key.set_value("EstimatedSize", &(size_kb as u32));
     }
 
     // Windows of the old version are closed and opened again as the new one.
-    let data = paths::data_dir();
+    // In a portable copy, the data is beside the program, not beside Setup.
+    let data = paths::data_dir_of(dir);
     let unseen = background::is_on(&data);
     let still_open = install::close(&open, &data, CLOSING);
     // One that is still open keeps its file until the next update.
@@ -247,11 +251,22 @@ fn clear(old: &Copy) {
 
 /// A server without this program would run on unseen, with the router's port
 /// open to it.
-fn stop_server() {
+fn stop_server() -> Result<(), String> {
     let env = Env::discover(Settings::load(&paths::data_dir()));
     if server::status(&env).state != State::Stopped || public::current(&env).is_some() {
-        let _ = public::stop(&env, &silent_log);
+        let stopped = public::stop(&env, &silent_log);
+        // It may have ended by itself at that moment.
+        if let Err(e) = stopped.or_else(|e| match server::status(&env).state {
+            State::Stopped => Ok(0),
+            _ => Err(e),
+        }) {
+            return Err(format!(
+                "The server is still running: {e} Nothing was removed.\r\n\r\nOpen {APP_TITLE}, press Stop server, and \
+                 try again. If that does not help, restart Windows first."
+            ));
+        }
     }
+    Ok(())
 }
 
 /// Removes what [`install`] put into `dir`. The user's server folder and
@@ -277,7 +292,7 @@ fn uninstall(dir: &Path) -> Result<(), String> {
     // the shortcuts that it has too are its own now.
     let other = Copy::find(&user()).filter(|copy| !copy.is_in(dir));
     if other.is_none() {
-        stop_server();
+        stop_server()?;
         server::remove_output_helper(&paths::data_dir());
         bsm_core::plain_path::remove_links();
     }
@@ -456,6 +471,10 @@ fn install_window(defaults: Options, there: Option<Copy>) -> Result<(), nwg::Nwg
             let open = is_open(&opts.dir) || opts.moved_from.as_ref().is_some_and(|c| is_open(&c.dir));
             let mut news = Vec::new();
             if let Some(old) = &opts.moved_from {
+                if let Err(e) = install::can_move(&old.dir, &opts.dir) {
+                    nwg::modal_error_message(&h.window, APP_TITLE, &e.to_string());
+                    return;
+                }
                 news.push(format!(
                     "{APP_TITLE} is in {} now. Setup moves it to {}. Your settings stay as they are.",
                     old.dir.display(),
@@ -558,8 +577,8 @@ fn main() {
         let params = nwg::MessageParams {
             title: APP_TITLE,
             content: &format!(
-                "Remove {APP_TITLE} from this PC?\r\n\r\nYour server folder, settings and logs in\r\n{}\r\nare kept. Delete that folder yourself if you no longer want them.\r\n\r\nA server that is running is stopped.",
-                paths::local_app_data().join(APP_NAME).display()
+                "Remove {APP_TITLE} from this PC?\r\n\r\nYour server folder, settings and logs in\r\n{}\r\nare kept. Delete that folder yourself if you no longer want them.\r\n\r\nA server that is running is stopped. The rule that Go public added to the Windows Firewall stays.",
+                paths::data_dir().display()
             ),
             buttons: nwg::MessageButtons::YesNo,
             icons: nwg::MessageIcons::Question,
@@ -569,7 +588,10 @@ fn main() {
         }
         match uninstall(&paths::exe_dir()) {
             Ok(()) => {
-                nwg::simple_message(APP_TITLE, &format!("{APP_TITLE} was removed."));
+                nwg::simple_message(
+                    APP_TITLE,
+                    &format!("{APP_TITLE} was removed.\r\n\r\nIf you have used Go public, the Windows Firewall still has the rule \"{RULE_NAME}\". To remove it: Windows Security > Firewall & network protection > Advanced settings > Inbound Rules."),
+                );
             }
             Err(e) => {
                 nwg::error_message(APP_TITLE, &e);

@@ -8,23 +8,24 @@ use crate::background::{JobResult, Message};
 use crate::i18n::{tl, tlf};
 use crate::shell::{open_in_explorer, open_url};
 use crate::{App, Dialog, Tab};
+use bsm_core::caretaker::count_players;
 use bsm_core::left_out::{self, Cause, Part};
 use bsm_core::rcon::{self, Player};
 use bsm_core::server::{self, Env, SetupOptions, State};
 use bsm_core::server_log::{Line, Tone};
 use bsm_core::{
-    autostart, discord, game, live, net, netcheck, paths, public, report, saves, script_mods, steam,
+    autostart, direct, discord, game, live, net, netcheck, paths, public, report, saves, script_mods, steam,
     steamcmd, update, Error,
 };
 use eframe::egui;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Sender, TryRecvError};
 
 const REPORT_COPIED: &str = "The report is on the clipboard. Paste it into your bug report or message.\n\n\
     Passwords, account names, your Windows user name, internet addresses and player ids were taken out. \
     Player names can still be in the server's output, so read it before you post it.";
 
-const FILES_HERE: &str = "Everything that was missing is on this PC now. Go on?\n\n\
+const FILES_HERE: &str = "The server files are on this PC now. Go on?\n\n\
     The first start puts the files in place, which can take a few minutes.";
 
 const NO_STEAM: &str = "\"Install through Steam\" needs the Steam program, and it was not found on this PC. \
@@ -39,10 +40,15 @@ pub enum Action {
     Start,
     /// Start if needed, and open the server to the internet.
     GoPublic,
+    /// Explicit click next to the public hosting disclosure.
+    HostPublic,
+    CancelPublic,
     /// The server files have come: offer to go on with what needed them.
     GoOn,
     /// Close it to the internet again; the server keeps running.
     GoPrivate,
+    /// Send the server to the user's friends in BOIII.
+    InviteFriends,
     Stop,
     Restart,
     /// The same without these parts, and why: what happened to the map.
@@ -111,6 +117,7 @@ pub enum Action {
     SavePreset,
     LoadPreset(String),
     DeletePreset(String),
+    ResumeLocal(saves::Save),
     ContinueSave(String),
     DeleteSave(String),
 
@@ -118,7 +125,85 @@ pub enum Action {
     Live(live::Command),
 }
 
+/// A question before something that cannot be taken back.
+#[derive(Debug, PartialEq, Eq)]
+struct Question {
+    title: String,
+    text: String,
+    yes: &'static str,
+}
+
 impl App {
+    /// For what a button asks for. What `--do` and a job ask for goes on
+    /// without a question: nobody may be there to answer it.
+    pub(crate) fn ask_or_perform(&mut self, ctx: &egui::Context, action: Action) {
+        let Some(Question { title, text, yes }) = self.question_before(&action) else {
+            return self.perform(ctx, action);
+        };
+        let (reply, answer) = channel();
+        let no = Some("Cancel");
+        self.dialog = Some(Dialog { title, text, yes, no, cancel: false, reply: Some(reply) });
+        self.asked = Some((action, answer));
+    }
+
+    /// What the user has just said yes to.
+    pub(crate) fn agreed_to(&mut self) -> Option<Action> {
+        let (action, answer) = self.asked.as_ref()?;
+        let is_job =
+            !matches!(action, Action::DeleteSave(_) | Action::RemoveScriptMod(_) | Action::DeletePreset(_));
+        if is_job && self.busy.is_some() {
+            return None; // Only one at a time: it would be forgotten.
+        }
+        let answer = answer.try_recv();
+        if answer == Err(TryRecvError::Empty) {
+            return None;
+        }
+        // Without an answer another message took the place of the question.
+        self.asked.take().filter(|_| answer == Ok(true)).map(|(action, _)| action)
+    }
+
+    /// What would be lost by this, if anything is.
+    fn question_before(&self, action: &Action) -> Option<Question> {
+        let ask = |title: String, text: String, yes| Some(Question { title, text, yes });
+        match action {
+            Action::Stop => ask(tl("Stop the server?"), self.who_is_dropped()?, "Stop server"),
+            Action::Restart | Action::RestartWithout(..) | Action::UseAgain => {
+                ask(tl("Restart the server?"), self.who_is_dropped()?, "Restart now")
+            }
+            Action::DeleteSave(slot) => {
+                let save = self.saves.iter().find(|save| save.slot == *slot)?;
+                let name = if slot == "auto" { tl("Autosave") } else { tlf("Slot {}", &[slot]) };
+                let (round, map) = (save.round.to_string(), self.discovery.map_title(&save.map));
+                let text = tlf("{}, round {} on {}. This cannot be undone.", &[&name, &round, &map]);
+                ask(tl("Delete this saved game?"), text, "Delete")
+            }
+            Action::RemoveScriptMod(name) => {
+                let text = tl("Its files are deleted from this program. This cannot be undone.");
+                ask(tlf("Remove {}?", &[name]), text, "Remove")
+            }
+            Action::DeletePreset(name) => {
+                ask(tlf("Delete the preset {}?", &[name]), tl("This cannot be undone."), "Delete")
+            }
+            _ => None,
+        }
+    }
+
+    /// None while nobody is in the game. Counts what the server says: the list
+    /// of names is not kept up to date on every page.
+    fn who_is_dropped(&self) -> Option<String> {
+        let status = self.status.as_ref().filter(|_| self.running())?;
+        match count_players(status) {
+            0 => None,
+            1 => Some(tl(
+                "One player is in the game. They are dropped, and the game is lost unless it was saved.",
+            )),
+            n => Some(tlf(
+                "{} players are in the game. They are dropped, and the game is lost unless it was saved.",
+                &[&n.to_string()],
+            )),
+        }
+    }
+
     /// Uses the port Proton VPN forwards, so friends can reach the server.
     fn follow_vpn_port(&mut self) {
         let lines = std::cell::RefCell::new(Vec::new());
@@ -139,6 +224,12 @@ impl App {
     }
 
     pub(crate) fn perform(&mut self, ctx: &egui::Context, action: Action) {
+        if matches!(
+            action,
+            Action::Start | Action::GoPublic | Action::GoPrivate | Action::Stop | Action::CancelPublic
+        ) {
+            self.pending_public = None;
+        }
         if matches!(action, Action::Start | Action::GoOn | Action::Restart | Action::Setup | Action::Repair) {
             self.follow_vpn_port();
         }
@@ -157,8 +248,7 @@ impl App {
             }),
             Action::Restart => self.run_job(ctx, "Restart server", |env, log, _| {
                 server::prepare_players(env, log);
-                server::stop(env, log)?;
-                server::start(env, log)?;
+                server::restart(env, log)?;
                 // A public server stays public, also on another port.
                 public::keep_open(env, log).map_err(Error::other)
             }),
@@ -210,17 +300,50 @@ impl App {
                         return Ok(());
                     }
                     if public {
-                        go_public_job(env, log, tx, &wake)
+                        go_public_job(env, log, tx, &wake, false)
                     } else {
                         start_job(env, log, tx)
                     }
                 });
             }
+            Action::CancelPublic => {
+                self.wants_public = false;
+                self.toast("Automatic public start cancelled. Steam downloads are managed in Steam.");
+            }
+            Action::HostPublic => {
+                if self.busy.is_some() || self.pending_public.is_some() { return; }
+                self.wants_public = false;
+                if !self.running() && !self.discovery.server_files && self.discovery.game_dir.is_some()
+                    && self.discovery.tool != steam::ServerTool::Installed && steam::has_client() {
+                    self.pending_public = Some(crate::PendingPublic::new(self.settings.clone(), self.discovery.tool));
+                    if self.discovery.tool == steam::ServerTool::NotThere {
+                        self.perform(ctx, Action::SteamInstall);
+                    }
+                    return;
+                }
+                let wake = ctx.clone();
+                self.run_job(ctx, "Go public", move |env, log, tx| go_public_job(env, log, tx, &wake, true));
+            }
             Action::GoPublic => {
                 self.wants_public = true;
                 let wake = ctx.clone();
-                self.run_job(ctx, "Go public", move |env, log, tx| go_public_job(env, log, tx, &wake));
+                self.run_job(ctx, "Go public", move |env, log, tx| go_public_job(env, log, tx, &wake, false));
             }
+            Action::InviteFriends => self.run_job(ctx, "Invite my BOIII friends", |env, log, tx| {
+                let text = match direct::invite_friends(env).map_err(Error::other)? {
+                    0 => "Your BOIII has no friends in its list yet. Send your friends the invite instead: they add the \
+                          server's friend code once."
+                        .to_string(),
+                    count => format!(
+                        "Sent to your BOIII friends ({count}). Whoever is in the game now sees a message and has the \
+                         server under Social > Friends from then on. For all others, use \"Copy a message for \
+                         friends\"."
+                    ),
+                };
+                log(&text);
+                let _ = tx.send(Message::Info("Invite my BOIII friends".into(), text));
+                Ok(())
+            }),
             Action::GoPrivate => self.run_job(ctx, "Close to the internet", |env, log, tx| {
                 if let Some(still_open) = public::make_private(env, log) {
                     log(&still_open);
@@ -264,7 +387,10 @@ impl App {
                 self.log.push(format!("Copied: {invite}"));
                 match self.limit_of_invite() {
                     Some(limit) => self.toast(format!("Invite copied. {limit}")),
-                    None => self.toast("Invite copied. Friends paste it into the game console (~ key)."),
+                    None if self.friend_code().is_some() => {
+                        self.toast("Invite copied. It has the friend code and what to do with it.");
+                    }
+                    None => self.toast("Invite copied. Friends paste it into the game console (the key below Esc, ~)."),
                 }
                 self.invite_was_copied();
             }
@@ -272,7 +398,8 @@ impl App {
                 let s = &self.settings;
                 let map = self.discovery.map_title(&s.map);
                 let needed = self.needed_by_players();
-                ctx.copy_text(net::message_for_friends(&s.server_name, &map, &self.invite(), &needed));
+                let address = self.invite_address();
+                ctx.copy_text(net::message_for_friends(&s.server_name, &map, &address, &s.password, &needed));
                 match self.limit_of_invite() {
                     Some(limit) => self.toast(format!("Message copied. {limit}")),
                     None => self.toast("Message copied. Paste it into your chat."),
@@ -400,6 +527,22 @@ impl App {
                 self.settings.presets.remove(&name);
                 self.toast(tlf("Preset \"{}\" deleted", &[&name]));
             }
+            Action::ResumeLocal(save) => {
+                if self.resume_candidate() != Some(&save) {
+                    self.toast("Saved games changed. Check the latest save.");
+                    return;
+                }
+                match saves::backup_resume(&self.discovery.server_dir, &save) {
+                    Ok(path) => self.log.push(format!("Resume backup: {}", path.display())),
+                    Err(e) => {
+                        self.dialog = Some(Dialog::notice("Continue last game", e.to_string()));
+                        return;
+                    }
+                }
+                self.settings.map = save.map;
+                self.settings.continue_save = save.slot;
+                self.perform(ctx, Action::Start);
+            }
             Action::ContinueSave(slot) => self.continue_from_save(slot),
             Action::DeleteSave(slot) => self.delete_save(&slot),
             Action::Live(command) => self.send_live(ctx, command),
@@ -473,7 +616,7 @@ impl App {
     fn console_command(&mut self, ctx: &egui::Context, line: String) {
         if line.trim().eq_ignore_ascii_case("quit") {
             // To the server alone it would be a crash, and it would be back at once.
-            return self.perform(ctx, Action::Stop);
+            return self.ask_or_perform(ctx, Action::Stop);
         }
         self.log.push(format!("> {line}"));
         // It is not in the server's own log.
@@ -532,12 +675,14 @@ impl App {
         }
     }
 
-    /// The next server start loads this save (and its map) instead of starting fresh.
+    /// The next server start loads this save (and its map) instead of starting
+    /// fresh. A rotation stays: the server begins it with this map.
     fn continue_from_save(&mut self, slot: String) {
         let Some(save) = self.saves.iter().find(|s| s.slot == slot).cloned() else { return };
         self.settings.continue_save = slot;
-        self.settings.rotation.clear();
-        self.settings.map = save.map.clone();
+        if self.settings.rotation.is_empty() {
+            self.settings.map = save.map.clone();
+        }
         let round = save.round.to_string();
         self.toast(if self.running() {
             tlf("Restart the server to continue at round {} on {}", &[&round, &save.map])
@@ -648,9 +793,7 @@ fn start_job(env: &Env, log: &dyn Fn(&str), tx: &Sender<Message>) -> JobResult {
     if !ensure_setup(env, SetupOptions::default(), log, tx)? {
         return Ok(());
     }
-    // Start is for your own network: a port left open by a crash is closed.
-    public::close(env, log);
-    server::start(env, log)?;
+    public::start_at_home(env, log)?;
     if env.settings.menu {
         log("Mod menu in the game: hold AIM and press MELEE. FIRE = down, AIM = up, USE = select, MELEE = back.");
     }
@@ -659,13 +802,28 @@ fn start_job(env: &Env, log: &dyn Fn(&str), tx: &Sender<Message>) -> JobResult {
     Ok(())
 }
 
-fn go_public_job(env: &Env, log: &dyn Fn(&str), tx: &Sender<Message>, wake: &egui::Context) -> JobResult {
+fn go_public_job(
+    env: &Env,
+    log: &dyn Fn(&str),
+    tx: &Sender<Message>,
+    wake: &egui::Context,
+    explicit_click: bool,
+) -> JobResult {
     // First, because without them there is nothing to agree to.
     if or_get_server_files(server::server_files_at_hand(env), tx)?.is_none() {
         return Ok(());
     }
     let plan = public::plan(env, true, log);
-    if let Some(question) = plan.question() {
+    // Keep the full question for commands, advanced settings and replacing a block rule.
+    let standard = explicit_click
+        && !plan.approval_changed
+        && env.settings.remember_public
+        && !env.settings.menu
+        && env.settings.listed
+        && env.settings.tunnel_address().is_none()
+        && !env.settings.port_forwarded
+        && !matches!(plan.firewall, netcheck::Firewall::Blocked);
+    if let Some(question) = plan.question().filter(|_| !standard) {
         if !ask(tx, wake, "Go public", question, "Go public") {
             log("Going public was cancelled. Nothing was changed.");
             return Ok(());
@@ -680,10 +838,21 @@ fn go_public_job(env: &Env, log: &dyn Fn(&str), tx: &Sender<Message>, wake: &egu
     if let Some(address) = &report.address {
         let invite = net::connect_to(address, &env.settings.password);
         let _ = tx.send(Message::Clipboard(invite.clone()));
-        text = format!(
-            "Send this to the people you want to play with. It is copied already:\n\n{invite}\n\n\
-             They press ~ in the game's main menu, paste it with Ctrl+V and press Enter.\n\n"
-        );
+        if standard
+            && direct::code_in(address).is_none()
+            && !report.findings.iter().any(|(level, _)| *level == netcheck::Level::Warn)
+        {
+            log("Checking BOIII's Internet list in the background. The invite is on the clipboard.");
+            return Ok(());
+        }
+        text =
+            format!("Send this to the people you want to play with. It is copied already:\n\n{invite}\n\n");
+        text.push_str(if direct::code_in(address).is_some() {
+            "The friend code stays the same, so they add it only once. \"Invite my BOIII friends\" on the Friends \
+             page does that for friends you have in BOIII already.\n\n"
+        } else {
+            "They press the key below Esc (~) in the game's main menu, paste it with Ctrl+V and press Enter.\n\n"
+        });
     } else {
         let _ = tx.send(Message::GoTo(Tab::Friends));
     }
@@ -725,7 +894,7 @@ fn play_job(env: &Env, log: &dyn Fn(&str), tx: &Sender<Message>, wake: &egui::Co
         "Game started".into(),
         tlf(
             "{}When the game shows its main menu:\n\n\
-             1. Press the ~ key (console)\n2. Paste with Ctrl+V\n3. Press Enter\n\n\
+             1. Press the key below Esc (~) to open the console\n2. Paste with Ctrl+V\n3. Press Enter\n\n\
              The join command is already on your clipboard:\n{}",
             &[&not_running_yet, &connect],
         ),

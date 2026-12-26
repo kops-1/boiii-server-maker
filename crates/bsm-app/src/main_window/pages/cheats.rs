@@ -1,7 +1,7 @@
 //! Mod menu tab: the menu in the game and switches that apply to every player.
 
 use crate::actions::Action;
-use crate::i18n::{t, tl};
+use crate::i18n::tl;
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, App};
@@ -20,7 +20,8 @@ const CONTROLS: [(&str, &str, &str); 5] = [
     ("MELEE", "back", "D-pad left, key 3"),
 ];
 
-const ARROW_KEYS_HINT: &str = "To use the arrow keys: paste it once into the game console (~). Each player \
+const ARROW_KEYS_HINT: &str =
+    "To use the arrow keys: paste it once into the game console (the key below Esc, ~). Each player \
     does this once.";
 
 const FEATURES: [(char, &str, &str); 8] = [
@@ -46,23 +47,18 @@ impl App {
 
     fn mod_menu_card(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let settings = &mut self.settings;
-        switch_row(
-            ui,
-            &mut settings.menu,
-            &t("Mod menu"),
-            &tl("Open it in the game: hold AIM and press MELEE."),
-        );
+        switch_row(ui, &mut settings.menu, "Mod menu", "Open it in the game: hold AIM and press MELEE.");
         if !settings.menu {
             return;
         }
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(t("Only for"));
+            label(ui, "Only for");
             let players = egui::TextEdit::singleline(&mut settings.menu_players)
                 .desired_width(300.0)
                 .hint_text(example("everyone"));
-            named(ui.add(players), "Players who may open the mod menu");
+            field(ui, true, players, "Players who may open the mod menu");
         });
         muted(ui, MENU_PLAYERS_HINT);
         ui.add_space(4.0);
@@ -73,7 +69,7 @@ impl App {
                 |ui| {
                     for (key, what, other) in CONTROLS {
                         ui.label(RichText::new(key).monospace().color(ACCENT));
-                        ui.label(t(what));
+                        label(ui, what);
                         muted(ui, other);
                         ui.end_row();
                     }
@@ -102,43 +98,21 @@ impl App {
         ui.add_space(2.0);
         ui.columns(2, |columns| {
             let [left, right] = columns else { return };
-            switch_row(left, &mut s.god_all, &t("God mode"), &tl("Nobody takes damage."));
-            switch_row(
-                left,
-                &mut s.ammo_all,
-                &t("Infinite ammo"),
-                &tl("Weapons and grenades never run out."),
-            );
-            switch_row(
-                left,
-                &mut s.start_perks,
-                &t("All perks"),
-                &tl("Everyone starts with every perk of the map."),
-            );
-            switch_row(
-                right,
-                &mut s.instakill_all,
-                &t("Insta-kill"),
-                &tl("Zombies die in one hit, all game."),
-            );
-            switch_row(right, &mut s.double_points, &t("Double points"), &tl("All game."));
-            switch_row(
-                right,
-                &mut s.keep_perks,
-                &t("Keep perks"),
-                &tl("Perks stay when a player goes down."),
-            );
+            switch_row(left, &mut s.god_all, "God mode", "Nobody takes damage.");
+            switch_row(left, &mut s.ammo_all, "Infinite ammo", "Weapons and grenades never run out.");
+            switch_row(left, &mut s.start_perks, "All perks", "Everyone starts with every perk of the map.");
+            switch_row(right, &mut s.instakill_all, "Insta-kill", "Zombies die in one hit, all game.");
+            switch_row(right, &mut s.double_points, "Double points", "All game.");
+            switch_row(right, &mut s.keep_perks, "Keep perks", "Perks stay when a player goes down.");
         });
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(t("Starting points"));
+            label(ui, "Starting points");
             let points = egui::DragValue::new(&mut s.start_points).range(0..=10_000_000).speed(500);
             named(ui.add(points), "Starting points");
             for (label, value) in START_POINT_PRESETS {
-                if ui.selectable_label(s.start_points == value, t(label)).clicked() {
-                    s.start_points = value;
-                }
+                pick(ui, &mut s.start_points, value, label);
             }
         });
     }

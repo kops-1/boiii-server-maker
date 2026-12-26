@@ -10,6 +10,14 @@ What you need
 - Call of Duty: Black Ops III installed through Steam, with Zombies.
 - An internet connection for the first setup.
 
+The program is not code-signed, so Windows SmartScreen may say "Windows
+protected your PC" when you open the installer. Make sure that you have the
+real file, then choose More info > Run anyway. To check it, open PowerShell in
+the folder with the download and type
+    Get-FileHash .\BoiiiServerMakerSetup.exe
+The result must be the same as in SHA256SUMS.txt on the release page:
+https://github.com/kops-1/boiii-server-maker/releases
+
 This program contains no game files. It uses the files of your own Black
 Ops III install, the free Steam tool "Call of Duty: Black Ops III - Unranked
 Dedicated Server" (Steam app 545990) and the BOIII client (boiii.exe), an
@@ -32,11 +40,11 @@ How to use it
    out, choose "Try again".
 4. Press "Play" to open the game on this PC. It starts BOIII on a port of
    its own, so it runs next to the server. When the game shows its main
-   menu, press the ~ key, paste with Ctrl+V and press Enter: the command
+   menu, press the key below Esc (~), paste with Ctrl+V and press Enter: the command
    that joins your server is already on the clipboard. (The game cannot be
    told to join by itself; the paste is needed.)
 5. Press "Copy invite" and send it to your friends. They paste it into the
-   game console (the ~ key).
+   game console (the key below Esc, ~).
 6. Press the star to put your server into the game's Favorites list on this
    PC (server browser > Favorites). Close the game first: it reads the list
    when it starts. Press the star again if you change the port.
@@ -46,8 +54,9 @@ Playing with people outside your home
 -------------------------------------
 Press "Go public" instead of "Start server". It starts the server, lets it
 through the Windows Firewall, asks your router to open the port, and copies
-the invite. The first time it tells you what it will change and asks; after
-that it is one click. Windows also asks for permission for the firewall.
+the invite. The main header button also requests missing files through Steam
+and continues automatically after installation. Steam and Windows may ask
+for approval. Advanced settings can require a confirmation.
 
 "Stop server" closes the router's port again. While the server is public, this
 program keeps the PC awake, asks the router again after the router restarts,
@@ -69,18 +78,32 @@ the window opens and starts the server again, as soon as you have signed in
 to Windows. If it was public, it is public again. Uninstalling this program
 takes the entry out of the startup apps.
 
-If it says the server is not open to the internet yet:
+If it says why the server is not open to everybody:
 - "Your router did not answer": switch on UPnP (or NAT-PMP) in the router's
   settings and press "Go public" again. Or forward the UDP port to this PC
   there by hand, switch on "I opened the port myself" (Friends page) and
   press "Go public" again.
-- "Your provider shares one address" (common on 4G/5G): no program can open
-  a port then. Use a free UDP tunnel such as playit.gg (Friends page), or
-  Radmin VPN with friends you know.
+
+On 4G/5G the app also tries PCP through the gateway for a direct public
+UDP port. This depends on gateway and carrier support. "Listed" means
+BOIII returned the address. Check that a player outside can actually join.
+Without a mapping, the game still tries to advertise if listing is on.
+"List unverified" means the app could not match the server on the list.
+Strict carriers can block incoming players. A friend code is requested
+separately. Switch listing off on the Friends page to stop advertising.
+1. Send the copied invite to your friends.
+2. They add the code once in BOIII's launcher: Friends > Add Friend.
+3. In the game: Social > Friends, pick your server, Join Game.
+The code stays the same. "Invite my BOIII friends" (Friends page) does step 2
+for friends in your BOIII who are in the game at that moment. The game goes
+straight from their PC to yours, so there is no extra delay. Friends need
+BOIII 3.1 or newer. If it fails for one friend, their network is as strict as
+yours: another connection on their side or Radmin VPN helps.
 
 A public server is in BOIII's server list, where everybody in the game can
 find it. "Show in BOIII's server list" (Friends page) keeps it out. A server
-that is not public, or that uses a tunnel, is never in the list.
+that is not public, that only friends can join, or that uses a tunnel, is
+never in the list.
 
 Strangers can join a public server without a password. Set a password, or
 leave the mod menu off: with the menu on and "Only for" empty, everyone can
@@ -97,6 +120,11 @@ Firewall > Advanced settings > Inbound Rules > "Boiii Server Maker".
 
 The pages
 ---------
+On a new PC the window opens with the simple view: Host, Game rules, Friends,
+Scores and Setup. "Show all tools" at the bottom of the menu brings the other
+pages, the UDP port and "Start with Windows". Whoever comes from an older
+version sees all of them from the start.
+
 Host        Who is in the game (while the server runs), the map, server name,
             password, room for players, port, the map rotation, saved games
             and presets. A preset remembers the map, the rotation, the mods,
@@ -422,6 +450,7 @@ bsm.exe does the same from a terminal:
     bsm setup --map zm_zod --port 27017
     bsm setup --map zm_town --mod none --menu on --start-points 5000
     bsm start --wait 180
+    bsm resume
     bsm public
     bsm watch
     bsm log --follow
@@ -447,7 +476,11 @@ The options for the new features are saved like the others: --fog-off,
 --hud-size, --hud-title, --welcome, --messages,
 --messages-every, --autosave-every, --save-announce, --save-who, --chat-saves,
 --live, --countdown and --save-on-stop. "bsm help" describes each one.
-"bsm say" and "bsm save" need --live on at the last start.
+"bsm save" needs --live on at the last start. "bsm say" works without it.
+
+Exit codes: 0 done, 1 error, 2 nothing was done because something is missing
+or you said no, 3 the server runs but cannot be reached (or a message or save
+did not get there).
 
 Where things are kept
 ---------------------
@@ -467,15 +500,19 @@ Portable use: create an empty file named portable.txt next to
 BoiiiServerMaker.exe. Everything is then kept in a "data" folder beside the
 program and the whole folder can be moved to another drive or PC.
 
-The program folder itself can be moved or copied anywhere at any time.
-Nothing in it depends on where it is.
+Stop the server and close the program before you move that folder. An
+installed copy cannot simply be moved: the shortcuts, the entry in Windows
+Settings and "Start with Windows" would lead nowhere. Run setup again and
+choose the other folder instead.
 
 Updating
 --------
 Run the new BoiiiServerMakerSetup.exe. The program may stay open: setup closes
 it and opens the new version. A server that is running keeps running, and your
 settings, server folder and scores are kept. If a file cannot be replaced, the
-old version stays complete.
+old version stays complete. Setup also stops when the folder has a file of
+yours with a name that it needs, such as README.txt: choose a folder of its
+own then.
 
 Removing it
 -----------
@@ -483,8 +520,47 @@ Windows Settings > Apps > Boiii Server Maker, or run uninstall.exe. A server
 that is running is stopped, and its port on the router is closed.
 The server folder and settings are kept; delete
 %LOCALAPPDATA%\BoiiiServerMaker yourself if you do not want them.
+If you have used "Go public", the Windows Firewall keeps its rule "Boiii
+Server Maker". To remove it: Windows Security > Firewall & network protection
+> Advanced settings > Inbound Rules.
 
-The icons are Google's Material Icons (Apache License 2.0, see
-LICENSE-icons.txt).
+What this program contacts, and when
+------------------------------------
+There is no account, no advertising and no usage statistics. Whoever is
+contacted sees your internet address, as every website does.
+
+api.github.com           Once a day while the window is open: is there a new
+                         version (switch on the Setup page). Also to find
+                         boiii.exe when it is missing.
+github.com               Downloads boiii.exe when it is missing.
+r2.ezz.lol               Downloads BOIII's data files, when BOIII has never
+                         run on this PC.
+steamcdn-a.akamaihd.net  Downloads Valve's steamcmd, if you choose that way.
+api.ipify.org            Tells your public address: for "Go public" and "Check
+                         network", about every 10 minutes while the server is
+                         public through a port you opened yourself, and while
+                         the program looks for your server in BOIII's list.
+master.ezz.lol and       BOIII's master server, UDP port 20810.
+m.ezz.lol                Server list: while a listed server is public and the
+                         window is open, the program looks whether it is
+                         there, every 45 seconds, later every 5 minutes.
+                         Friend code: while the server has one, every 5
+                         seconds, also with the window closed: the code, a
+                         random token, and this PC's address in your home
+                         network. "Invite my BOIII friends" sends the friends'
+                         codes and the server's name.
+stun.cloudflare.com and  Once when the friend code is switched on, to see
+stun.l.google.com        whether your network suits it.
+discord.com              Only if you set up a webhook: what the message shows.
+
+"Go public" also asks your router to open the port, and tries your own public
+address. BOIII and Steam are programs of their own: BOIII updates itself, and
+announces a public server that is listed, with its address, name, map and
+players. "Show in BOIII's server list" (Friends page) switches that off.
+
+The program is under the MIT License (LICENSE.txt). The icons are Google's
+Material Icons (Apache License 2.0, LICENSE-icons.txt). The other software
+inside, its licences and where to get its source: THIRD-PARTY-LICENSES.txt and
+LICENSES-rust-library.html.
 
 Not affiliated with Activision, Treyarch, Valve or the BOIII project.

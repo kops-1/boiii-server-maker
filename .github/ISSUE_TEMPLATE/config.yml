@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A friend cannot get in, or the server does not start
+    url: https://github.com/kops-1/boiii-server-maker#limitations-and-troubleshooting
+    about: Look here first. The Friends page and the Log page of the app also say what to do.
+  - name: Security problem
+    url: https://github.com/kops-1/boiii-server-maker/security/advisories/new
+    about: Report it in private, not as an issue.
+  - name: Problem of BOIII itself
+    url: https://github.com/Ezz-lol/boiii-free/issues
+    about: This app only sets BOIII up and starts it.

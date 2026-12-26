@@ -13,7 +13,7 @@ use std::time::Duration;
 const ERROR: &str = "[Com][Error] Called from ";
 /// The same without a code. The server ends after it.
 const FATAL: &str = "[Sys_Error] Called from ";
-const MESSAGE: &str = "with message: \"";
+const MESSAGE: &str = " with message: \"";
 const CODE: &str = "\", code: ";
 /// Fatal, "drop", and "drop" by a script. Others mean a client, or a change of the map.
 const ENDS_THE_MAP: u32 = 0x1 | 0x2 | 0x40;
@@ -96,6 +96,23 @@ impl Said {
     }
 }
 
+/// The message that begins in a line, and whether it is the kind that ends the
+/// server. It begins the line, or stands right `behind` one without a line end.
+/// What players are called or say has something before or in it.
+fn message(line: &str, behind: bool) -> Option<(bool, &str)> {
+    let of = |line: &'_ str, kind: &str| -> Option<usize> {
+        let address = line.strip_prefix(kind)?.strip_prefix("0x")?;
+        let rest = address.trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        Some(line.len() - rest.strip_prefix(MESSAGE)?.len())
+    };
+    let begins = |line| {
+        [(false, ERROR), (true, FATAL)].into_iter().find_map(|(fatal, kind)| Some((fatal, of(line, kind)?)))
+    };
+    let mut starts =
+        std::iter::once(0).chain(line.match_indices("\"[").filter(|_| behind).map(|(at, _)| at + 1));
+    starts.find_map(|at| begins(&line[at..]).map(|(fatal, text)| (fatal, &line[at + text..])))
+}
+
 /// All messages that are there to their end. BOIII writes each one twice, by
 /// two ways that can be at different speeds, so their lines can be mixed.
 fn parse(output: &str) -> Vec<Said> {
@@ -104,10 +121,9 @@ fn parse(output: &str) -> Vec<Said> {
     let mut open: Option<(Said, usize)> = None;
     for line in output.lines() {
         let line = without_colours(line);
-        let fatal = line.contains(FATAL);
-        let start = if fatal || line.contains(ERROR) { line.split_once(MESSAGE) } else { None };
-        let text = match (start, &mut open) {
-            (Some((_, text)), _) => {
+        let behind = open.as_ref().is_some_and(|(said, _)| said.code.is_none());
+        let text = match (message(&line, behind), &mut open) {
+            (Some((fatal, text)), _) => {
                 // The game marks its own texts with a sign for "do not translate".
                 let text = text.trim_start_matches(|c: char| c.is_control() || c == '§').trim();
                 let meaning = text.split(CODE).next().unwrap_or(text).trim_end_matches('"');
@@ -227,6 +243,21 @@ Error: Fastfile for zone 'zm_town' is corrupt or unreadable.\"[server] bye
         assert_eq!(one("Server crashed", 2), []);
         assert_eq!(one("\u{15}The server stopped because of a script error.", 2), []);
         assert_eq!(told("Error: something else\nFix: nothing\n\", code: 2\n"), []);
+    }
+
+    #[test]
+    fn a_name_or_a_message_is_no_error() {
+        let error = "[Com][Error] Called from 0x1 with message: \"Bad thing\", code: 2";
+        assert_eq!(told(&format!("{error}\n")).len(), 1);
+        for line in [
+            format!("kops: {error}"),
+            error.replace(" with", ": with"),
+            error.replace("0x1", "0x1: x"),
+            format!("say;0;1;kops;\"{error}"),
+            format!("x: {}", error.replace("[Com][Error]", "[Sys_Error]")),
+        ] {
+            assert_eq!(told(&format!("Loading map zm_zod\n{line}\n")), [], "{line}");
+        }
     }
 
     #[test]

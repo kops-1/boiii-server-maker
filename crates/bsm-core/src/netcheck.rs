@@ -47,8 +47,19 @@ pub fn normalize_tunnel(address: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
+/// Tests of the whole program say what this PC's public address is, or any
+/// other word for none: `BSM_PUBLIC_IP`, only in debug builds. Then nobody on
+/// the internet is asked, and nothing is sent to that address.
+pub(crate) fn stand_in() -> Option<Option<Ipv4Addr>> {
+    let ip = std::env::var("BSM_PUBLIC_IP").ok().filter(|_| cfg!(debug_assertions));
+    ip.map(|ip| ip.parse().ok())
+}
+
 /// This PC's public IPv4 address as an outside service sees it.
 pub fn public_ip(work_dir: &Path) -> Option<Ipv4Addr> {
+    if let Some(ip) = stand_in() {
+        return ip;
+    }
     let file = work_dir.join("public-ip.txt");
     crate::download::download_within(PUBLIC_IP_URL, &file, Duration::from_secs(8)).ok()?;
     let text = std::fs::read_to_string(&file).ok()?;
@@ -64,12 +75,111 @@ pub struct MasterResult {
     pub listed: bool,
     /// Servers in the answer.
     pub entries: u32,
+    /// Only Internet list entries for the host's own public IP.
+    pub ports: Vec<u16>,
+    /// The master returned a candidate but BOIII did not answer locally.
+    pub unanswered: bool,
     pub error: String,
+}
+
+/// The master can confirm discovery, never that a remote player can join.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Listing {
+    Listed,
+    Missing,
+    Unavailable,
+    /// A shared address alone cannot identify this server.
+    Unverified,
+    /// The host could not query a listed port at its public IP.
+    NoReply,
+}
+
+/// Try only endpoints published by BOIII at our UDP egress address. Some
+/// carriers block loopback even when other players can use this listing.
+pub fn mobile_listing(data: &Path, info: &std::collections::BTreeMap<String, String>) -> Listing {
+    let Some(ip) = crate::direct::public_ip(data)
+        .or_else(|| public_ip(&data.join("tmp")).filter(|ip| crate::router::is_internet_address(*ip)))
+    else {
+        return Listing::Unavailable;
+    };
+    let protocol = info.get("protocol").and_then(|s| s.parse().ok()).unwrap_or(8);
+    let mut result = Listing::Unavailable;
+    let mut tried = Vec::new();
+    for host in MASTER_HOSTS {
+        let mut answer = query_master(host, ip, 0, protocol);
+        identify(&mut answer, ip, info, &mut tried);
+        if answer.listed {
+            return Listing::Listed;
+        }
+        if answer.unanswered {
+            result = Listing::NoReply;
+        } else if answer.responded && result == Listing::Unavailable {
+            result = Listing::Unverified;
+        }
+    }
+    result
+}
+
+fn identify(
+    answer: &mut MasterResult,
+    ip: Ipv4Addr,
+    info: &std::collections::BTreeMap<String, String>,
+    tried: &mut Vec<u16>,
+) {
+    answer.listed = false;
+    answer.unanswered = false;
+    if !info.get("xuid").is_some_and(|x| u64::from_str_radix(x, 16).is_ok_and(|id| id != 0)) {
+        return;
+    }
+    for &port in &answer.ports {
+        if tried.len() >= 4 {
+            break;
+        }
+        if tried.contains(&port) {
+            continue;
+        }
+        tried.push(port);
+        // Retry one lost datagram on a solitary candidate. Never retry a
+        // different server's valid reply or expand to unlisted ports.
+        let response = net::query(ip.into(), port, Duration::from_millis(1200)).or_else(|| {
+            if answer.ports.len() == 1 && tried.len() == 1 {
+                net::query(ip.into(), port, Duration::from_secs(3))
+            } else {
+                None
+            }
+        });
+        let Some(there) = response else {
+            answer.unanswered = true;
+            continue;
+        };
+        if crate::public::same_server(info, &there) {
+            answer.listed = true;
+            break;
+        }
+    }
+}
+
+pub fn listing(endpoint: std::net::SocketAddrV4, protocol: u32) -> Listing {
+    let mut state = Listing::Unavailable;
+    for host in MASTER_HOSTS {
+        let answer = query_master(host, *endpoint.ip(), endpoint.port(), protocol);
+        if answer.listed {
+            return Listing::Listed;
+        }
+        if answer.responded {
+            state = Listing::Missing;
+        }
+    }
+    state
 }
 
 /// Reads one `getserversResponse` packet: entries are 4 address bytes, a
 /// 2-byte port (high byte first) and a `\` separator. Returns (entries, listed).
 pub fn parse_master_packet(data: &[u8], target: Ipv4Addr, port: u16) -> Option<(u32, bool)> {
+    read_packet(data, target, port, &mut Vec::new())
+}
+
+fn read_packet(data: &[u8], target: Ipv4Addr, port: u16, ports: &mut Vec<u16>) -> Option<(u32, bool)> {
     let marker = b"getserversResponse";
     let start = data.windows(marker.len()).position(|w| w == marker)?;
     let sep = data[start + marker.len()..].iter().position(|b| *b == b'\\')? + start + marker.len();
@@ -79,8 +189,11 @@ pub fn parse_master_packet(data: &[u8], target: Ipv4Addr, port: u16) -> Option<(
     while i + 6 < data.len() && data[i + 6] == b'\\' {
         entries += 1;
         let p = u16::from(data[i + 4]) * 256 + u16::from(data[i + 5]);
-        if data[i..i + 4] == target.octets() && p == port {
-            listed = true;
+        if data[i..i + 4] == target.octets() && p != 0 {
+            listed |= p == port;
+            if ports.len() < 16 && !ports.contains(&p) {
+                ports.push(p);
+            }
         }
         i += 7;
     }
@@ -97,14 +210,24 @@ pub fn query_master(host: &str, target: Ipv4Addr, port: u16, protocol: u32) -> M
             return result;
         }
     };
-    let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+    query_at(addr, target, port, protocol, result)
+}
+
+fn query_at(
+    addr: std::net::SocketAddr,
+    target: Ipv4Addr,
+    port: u16,
+    protocol: u32,
+    mut result: MasterResult,
+) -> MasterResult {
+    let Ok(sock) = UdpSocket::bind(crate::net::asking(addr.ip())) else {
         result.error = "no socket".into();
         return result;
     };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(2500)));
     let mut request = vec![0xFFu8; 4];
     request.extend_from_slice(format!("getservers T7 {protocol} full empty").as_bytes());
-    if sock.send_to(&request, addr).is_err() {
+    if sock.connect(addr).is_err() || sock.send(&request).is_err() {
         result.error = "could not send".into();
         return result;
     }
@@ -112,8 +235,8 @@ pub fn query_master(host: &str, target: Ipv4Addr, port: u16, protocol: u32) -> M
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut buf = vec![0u8; 65536];
     while Instant::now() < deadline {
-        let Ok((n, _)) = sock.recv_from(&mut buf) else { break };
-        match parse_master_packet(&buf[..n], target, port) {
+        let Ok(n) = sock.recv(&mut buf) else { break };
+        match read_packet(&buf[..n], target, port, &mut result.ports) {
             Some((entries, listed)) => {
                 result.responded = true;
                 result.entries += entries;
@@ -154,17 +277,21 @@ pub fn firewall_for(exe: &Path) -> Firewall {
     else {
         return Firewall::Unknown("PowerShell not found".into());
     };
-    let program = crate::firewall::rule_path(exe).display().to_string().replace('\'', "''");
-    let script = FIREWALL_SCRIPT.replace("{program}", &program);
-    let out = std::process::Command::new(ps)
-        .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(script)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    match out {
+    match firewall_query(&ps, &crate::firewall::rule_path(exe)).output() {
         Ok(o) => parse_firewall(&String::from_utf8_lossy(&o.stdout)),
         Err(e) => Firewall::Unknown(e.to_string()),
     }
+}
+
+/// The path goes beside the script and not into it: PowerShell also ends a text
+/// at curly quotes, which a folder name can have, and would run the rest of it.
+fn firewall_query(ps: &Path, program: &Path) -> std::process::Command {
+    let mut query = std::process::Command::new(ps);
+    query
+        .args(["-NoProfile", "-NonInteractive", "-Command", FIREWALL_SCRIPT])
+        .env("BSM_PROGRAM", program)
+        .creation_flags(CREATE_NO_WINDOW);
+    query
 }
 
 /// Prints `allow=<rules> block=<rules> off=<0 or 1>`.
@@ -180,7 +307,7 @@ if ($kinds.Count) {
   if ($? -and -not $on.Count) { $off = 1 }
 }
 $a = 0; $b = 0
-Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program '{program}' | ForEach-Object {
+Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program $env:BSM_PROGRAM | ForEach-Object {
   $r = $_ | Get-NetFirewallRule
   if ($r.Enabled -ne 'True' -or $r.Direction -ne 'Inbound') { return }
   $protocol = [string]($r | Get-NetFirewallPortFilter).Protocol
@@ -223,6 +350,8 @@ pub struct Report {
     pub tunnel: Option<String>,
     /// Where players on the internet connect to, while the server is public.
     pub open: Option<String>,
+    /// With a friend code: whether BOIII's master server knows the server now.
+    pub known: bool,
 }
 
 /// Runs all checks. Takes several seconds (firewall query, master servers).
@@ -238,13 +367,30 @@ pub fn check(env: &Env, log: &dyn Fn(&str)) -> Report {
     let open = crate::public::current(env).filter(|_| status.state != crate::server::State::Stopped);
     let mut masters = Vec::new();
     let announced = crate::public::is_announced(env);
-    if let Some(ip) = public_ip.filter(|_| announced) {
+    if let Some(endpoint) =
+        open.as_ref().filter(|_| announced).and_then(|o| o.address.parse::<std::net::SocketAddrV4>().ok())
+    {
         log("Asking the BOIII server list...");
         // The list knows the router's port, which can differ from the server's.
-        let listed = open.as_ref().and_then(|o| o.mapping.as_ref()).map_or(port, |m| m.external);
+        let (ip, listed) = (*endpoint.ip(), endpoint.port());
         let protocol = status.info.get("protocol").and_then(|p| p.parse().ok()).unwrap_or(8);
         for host in MASTER_HOSTS {
             masters.push(query_master(host, ip, listed, protocol));
+        }
+    }
+    if announced && open.as_ref().is_some_and(|o| o.discover) {
+        log("Checking BOIII's list for the server ID at the carrier address...");
+        if let Some(ip) = crate::direct::public_ip(&env.data_dir)
+            .or(public_ip)
+            .filter(|ip| crate::router::is_internet_address(*ip))
+        {
+            let protocol = status.info.get("protocol").and_then(|p| p.parse().ok()).unwrap_or(8);
+            let mut tried = Vec::new();
+            for host in MASTER_HOSTS {
+                let mut answer = query_master(host, ip, 0, protocol);
+                identify(&mut answer, ip, &status.info, &mut tried);
+                masters.push(answer);
+            }
         }
     }
     Report {
@@ -257,6 +403,7 @@ pub fn check(env: &Env, log: &dyn Fn(&str)) -> Report {
         listed: env.settings.listed,
         tunnel: env.settings.tunnel_address().map(|s| s.to_string()),
         open: open.map(|o| o.address),
+        known: crate::direct::is_known(&env.data_dir),
     }
 }
 
@@ -309,10 +456,24 @@ pub fn findings(r: &Report) -> Vec<(Level, String)> {
             let o = ip.octets();
             let shared = (o[0] == 100 && (64..128).contains(&o[1])) || ip.is_private();
             out.push((Level::Info, format!("Your public address is {ip}.")));
-            if let Some(address) = &r.open {
-                out.push((Level::Good, format!("The server is public: players connect to {address}.")));
+            if let Some(code) = r.open.as_deref().and_then(crate::direct::code_in) {
+                out.push(if r.known {
+                    (Level::Info, format!("Friend code {code} registered. An outside join is unverified."))
+                } else {
+                    (
+                        Level::Warn,
+                        "BOIII's master server, where friends find the server, does not answer at the moment. \
+                         Whoever plays already can go on."
+                            .into(),
+                    )
+                });
+            } else if let Some(address) = &r.open {
+                out.push((
+                    Level::Good,
+                    format!("The server address is {address}. Outside access is unverified."),
+                ));
             } else if shared {
-                out.push((Level::Warn, "That is a shared provider address (carrier-grade NAT). Port forwarding cannot work; use Radmin VPN or a tunnel.".into()));
+                out.push((Level::Warn, "That is a shared provider address (carrier-grade NAT). Go public tries automatic mapping, direct discovery when listing is on, and a backup friend code. Your carrier may block incoming queries.".into()));
             } else {
                 out.push((
                     Level::Info,
@@ -336,6 +497,10 @@ pub fn findings(r: &Report) -> Vec<(Level, String)> {
             out.push((Level::Info, "The BOIII server list did not answer.".into()));
         } else if responded.iter().any(|m| m.listed) {
             out.push((Level::Good, "The BOIII server list shows your server. This does not prove friends can reach it, only that the server announced itself.".into()));
+        } else if responded.iter().any(|m| m.unanswered) {
+            out.push((Level::Warn, "BOIII returned a port at your public IP. This PC received no valid game reply there. Outside access remains unverified.".into()));
+        } else if r.open.as_deref().and_then(crate::direct::code_in).is_some() {
+            out.push((Level::Info, "Could not verify this server on BOIII's list. Mobile networks can block the host's own query.".into()));
         } else if r.server_answers {
             out.push((Level::Info, "The BOIII server list does not show your server (normal for a few minutes after a start, and behind a shared address).".into()));
         }
@@ -343,6 +508,7 @@ pub fn findings(r: &Report) -> Vec<(Level, String)> {
         let why = match (&r.tunnel, r.listed) {
             (Some(_), _) => "it can only show the address of this PC, not the tunnel",
             (None, false) => "that is switched off on the Friends page",
+            (None, true) if r.open.is_some() => "public discovery is inactive for this friend code",
             (None, true) => "only a public server is announced there",
         };
         out.push((Level::Info, format!("Your server is not in BOIII's server list: {why}.")));
@@ -399,6 +565,95 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_name_is_never_part_of_the_powershell_script() {
+        let program = Path::new("C:\\Sam\u{2019}s server\u{2018}; 'x'\\boiii.exe");
+        let query = firewall_query(Path::new("powershell.exe"), program);
+        assert!(query.get_args().all(|arg| !arg.to_string_lossy().contains("Sam")));
+        assert!(FIREWALL_SCRIPT.contains("-Program $env:BSM_PROGRAM"));
+        assert!(query
+            .get_envs()
+            .any(|(name, value)| name == "BSM_PROGRAM" && value == Some(program.as_os_str())));
+    }
+
+    #[test]
+    fn listing_checks_the_assigned_external_port_over_udp() {
+        let master = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        master.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let address = master.local_addr().unwrap();
+        let ip = Ipv4Addr::new(51, 235, 8, 110);
+        let task = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let mut buf = [0; 512];
+                let (n, from) = master.recv_from(&mut buf).unwrap();
+                assert_eq!(&buf[4..n], b"getservers T7 8 full empty");
+                let mut response = b"\xff\xff\xff\xffgetserversResponse\n\\".to_vec();
+                response.extend(ip.octets());
+                response.extend(31000u16.to_be_bytes());
+                response.extend(b"\\EOT");
+                master.send_to(&response, from).unwrap();
+            }
+        });
+        let external = query_at(address, ip, 31000, 8, MasterResult::default());
+        assert!(external.responded && external.listed);
+        let internal = query_at(address, ip, 27017, 8, MasterResult::default());
+        assert!(internal.responded && !internal.listed);
+        assert_eq!(internal.ports, [31000]);
+        task.join().unwrap();
+    }
+
+    #[test]
+    fn mobile_listing_matches_the_server_id_on_a_translated_port() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for id in ["abcd", "1234"] {
+                let mut buf = [0; 256];
+                let (n, peer) = socket.recv_from(&mut buf).unwrap();
+                let token = std::str::from_utf8(&buf[4..n]).unwrap().strip_prefix("getInfo ").unwrap();
+                let mut reply = b"\xff\xff\xff\xffinfoResponse\n".to_vec();
+                reply.extend(
+                    format!("\\challenge\\{token}\\hostname\\Test\\xuid\\{id}\\sv_maxclients\\4").as_bytes(),
+                );
+                socket.send_to(&reply, peer).unwrap();
+            }
+        });
+        let mut answer = MasterResult { ports: vec![port], ..Default::default() };
+        let mut info = net::parse_info("\\hostname\\Test\\sv_maxclients\\4");
+        identify(&mut answer, Ipv4Addr::LOCALHOST, &info, &mut vec![]);
+        assert!(!answer.listed);
+        info.insert("xuid".into(), "1234".into());
+        for expected in [false, true] {
+            identify(&mut answer, Ipv4Addr::LOCALHOST, &info, &mut vec![]);
+            assert_eq!(answer.listed, expected);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn mobile_query_retries_a_dropped_packet_and_checks_the_identity() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let task = std::thread::spawn(move || {
+            let mut buf = [0; 256];
+            socket.recv_from(&mut buf).unwrap();
+            let (n, peer) = socket.recv_from(&mut buf).unwrap();
+            let token = std::str::from_utf8(&buf[4..n]).unwrap().strip_prefix("getInfo ").unwrap();
+            let mut reply = b"\xff\xff\xff\xffinfoResponse\n".to_vec();
+            reply.extend(
+                format!("\\challenge\\{token}\\hostname\\Test\\xuid\\1234\\sv_maxclients\\4").as_bytes(),
+            );
+            socket.send_to(&reply, peer).unwrap();
+        });
+        let info = net::parse_info("\\hostname\\Test\\xuid\\1234\\sv_maxclients\\4");
+        let mut answer = MasterResult { ports: vec![port], ..Default::default() };
+        identify(&mut answer, Ipv4Addr::LOCALHOST, &info, &mut vec![]);
+        task.join().unwrap();
+        assert!(answer.listed && !answer.unanswered);
+    }
+
+    #[test]
     fn master_packets() {
         let target = Ipv4Addr::new(51, 235, 8, 110);
         let mut packet = vec![0xFF; 4];
@@ -441,11 +696,14 @@ mod tests {
                 responded: true,
                 listed: false,
                 entries: 100,
+                ports: vec![],
+                unanswered: false,
                 error: String::new(),
             }],
             listed: true,
             tunnel: None,
             open: None,
+            known: false,
         };
         let text = format(&base);
         assert!(text.contains("[ OK ] The server is running"));
@@ -469,7 +727,7 @@ mod tests {
 
         good.open = Some("51.235.8.110:27019".into());
         let text = format(&good);
-        assert!(text.contains("players connect to 51.235.8.110:27019") && !text.contains("press Go public"));
+        assert!(text.contains("server address is 51.235.8.110:27019") && !text.contains("press Go public"));
 
         let mut home = base.clone();
         home.masters.clear();

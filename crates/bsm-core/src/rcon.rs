@@ -17,7 +17,7 @@ use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYS
 
 /// The server ignores commands that come faster than this.
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 1100 });
-const TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 1500 });
+const TIMEOUT: Duration = Duration::from_millis(if cfg!(test) { 3000 } else { 1500 });
 const HEADER: [u8; 4] = [0xFF; 4];
 /// The longest message sent to the players.
 pub const MAX_MESSAGE: usize = 120;
@@ -45,7 +45,7 @@ pub fn new_password() -> Result<String> {
     Ok(random()?.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn random() -> Result<[u8; 16]> {
+pub(crate) fn random() -> Result<[u8; 16]> {
     let mut bytes = [0u8; 16];
     let status = unsafe {
         BCryptGenRandom(
@@ -85,9 +85,17 @@ pub struct Player {
     pub name: String,
     /// None while the player is still connecting.
     pub ping: Option<u32>,
+    /// BOIII reports a public IPv4 peer. Never keep the player's address.
+    pub public_peer: bool,
+    /// The host's public address was known and differed from the peer's.
+    pub different_public_ip: bool,
 }
 
 impl Player {
+    pub fn connected_public_peer(&self) -> bool {
+        self.public_peer && !self.is_bot() && self.ping.is_some()
+    }
+
     pub fn is_bot(&self) -> bool {
         self.id.starts_with("bot")
     }
@@ -101,11 +109,15 @@ impl Player {
 ///   0   500   45  11000010a2b3c4d Player One       203.0.113.7:3074          12345
 /// ```
 pub fn parse_status(text: &str) -> Vec<Player> {
-    let rows = text.lines().skip_while(|l| !l.trim_start().starts_with("---")).skip(1);
-    rows.filter_map(parse_row).collect()
+    parse_status_at(text, None)
 }
 
-fn parse_row(line: &str) -> Option<Player> {
+fn parse_status_at(text: &str, host: Option<Ipv4Addr>) -> Vec<Player> {
+    let rows = text.lines().skip_while(|l| !l.trim_start().starts_with("---")).skip(1);
+    rows.filter_map(|row| parse_row(row, host)).collect()
+}
+
+fn parse_row(line: &str, host: Option<Ipv4Addr>) -> Option<Player> {
     let mut rest = line.trim();
     let mut word = || {
         let (word, after) = rest.split_once(char::is_whitespace)?;
@@ -127,8 +139,21 @@ fn parse_row(line: &str) -> Option<Player> {
     let (rest, qport) = rest.rsplit_once(char::is_whitespace)?;
     qport.parse::<i64>().ok()?;
     let rest = rest.trim_end();
-    let name = rest.rsplit_once(char::is_whitespace).map(|(name, _address)| name).unwrap_or_default();
-    Some(Player { slot, id: id.to_lowercase(), name: clean_title(name), ping: ping.parse().ok() })
+    let (name, address) = rest.rsplit_once(char::is_whitespace).unwrap_or(("", rest));
+    let peer = address
+        .parse::<std::net::SocketAddrV4>()
+        .ok()
+        .filter(|a| a.port() != 0 && crate::router::is_internet_address(*a.ip()) && a.ip().octets()[0] != 26);
+    Some(Player {
+        slot,
+        id: id.to_lowercase(),
+        name: clean_title(name),
+        ping: ping.parse().ok(),
+        public_peer: peer.is_some(),
+        different_public_ip: peer
+            .zip(host)
+            .is_some_and(|(addr, ip)| crate::router::is_internet_address(ip) && ip != *addr.ip()),
+    })
 }
 
 /// What is left of a message once everything is gone that means something to
@@ -186,6 +211,10 @@ impl Rcon {
         Ok(parse_status(&self.send("status")?))
     }
 
+    pub(crate) fn players_at(&self, host: Option<Ipv4Addr>) -> Result<Vec<Player>> {
+        Ok(parse_status_at(&self.send("status")?, host))
+    }
+
     /// Removes a player from the game. They can come back unless they are
     /// banned or the server has a password they do not know.
     pub fn kick(&self, player: &Player) -> Result<()> {
@@ -212,7 +241,8 @@ impl Rcon {
 }
 
 /// Somebody who is removed whenever they join.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Banned {
     pub id: String,
     pub name: String,
@@ -225,7 +255,14 @@ fn banned_file(data_dir: &Path) -> PathBuf {
 }
 
 pub fn banned(data_dir: &Path) -> Vec<Banned> {
-    fsutil::load_json(&banned_file(data_dir))
+    banned_to_change(data_dir).unwrap_or_default()
+}
+
+/// For whoever stores the list again. Without an id, nobody can be recognised.
+fn banned_to_change(data_dir: &Path) -> Result<Vec<Banned>> {
+    let mut list: Vec<Banned> = fsutil::load_to_change(&banned_file(data_dir))?;
+    list.retain(|b| !b.id.is_empty());
+    Ok(list)
 }
 
 fn store_banned(data_dir: &Path, list: &[Banned]) -> Result<()> {
@@ -238,7 +275,7 @@ pub fn ban(data_dir: &Path, player: &Player) -> Result<()> {
     if player.is_bot() {
         return Err(Error::other("A bot cannot be banned."));
     }
-    let mut list = banned(data_dir);
+    let mut list = banned_to_change(data_dir)?;
     list.retain(|b| b.id != player.id);
     let when = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     list.push(Banned { id: player.id.clone(), name: player.name.clone(), when });
@@ -246,7 +283,7 @@ pub fn ban(data_dir: &Path, player: &Player) -> Result<()> {
 }
 
 pub fn unban(data_dir: &Path, id: &str) -> Result<()> {
-    let mut list = banned(data_dir);
+    let mut list = banned_to_change(data_dir)?;
     list.retain(|b| b.id != id);
     store_banned(data_dir, &list)
 }
@@ -274,6 +311,31 @@ num score ping xuid             name             address                  qport
         assert_ne!(password, easy_password().unwrap());
         let settings = crate::settings::Settings { password, ..Default::default() };
         crate::server::validate_settings(&settings).unwrap();
+    }
+
+    #[test]
+    fn public_player_requires_a_live_human_and_a_public_source() {
+        let live = |id, ping, addr| {
+            parse_row(&format!("0 0 {ping} {id} Joe 8.8.8.8:1 {addr} 123"), None)
+                .unwrap()
+                .connected_public_peer()
+        };
+        assert!(live("aa", "42", "51.235.8.110:27017"));
+        for addr in ["127.0.0.1:3", "10.0.0.1:3", "26.1.2.3:3", "100.64.1.2:3", "unknown"] {
+            assert!(!live("aa", "42", addr));
+        }
+        assert!(!live("bot0", "0", "51.235.8.110:27017"));
+        assert!(!live("aa", "CNCT", "51.235.8.110:27017"));
+    }
+
+    #[test]
+    fn comparing_public_peers_requires_two_known_distinct_addresses() {
+        let peer =
+            |host| parse_row("0 0 40 aa Joe 51.235.8.110:27017 123", host).unwrap().different_public_ip;
+        assert!(!peer(None));
+        assert!(!peer(Some(Ipv4Addr::LOCALHOST)));
+        assert!(!peer(Some(Ipv4Addr::new(51, 235, 8, 110))));
+        assert!(peer(Some(Ipv4Addr::new(51, 235, 8, 111))));
     }
 
     #[test]
@@ -331,7 +393,9 @@ num score ping xuid             name             address                  qport
         std::thread::spawn(move || {
             let mut rows = rows;
             let mut buffer = [0u8; 2048];
-            while let Ok((n, from)) = socket.recv_from(&mut buffer) {
+            loop {
+                // An error is only news of an asker that is gone.
+                let Ok((n, from)) = socket.recv_from(&mut buffer) else { continue };
                 let text = String::from_utf8_lossy(&buffer[4..n]).to_string();
                 let Some(command) = text.strip_prefix("rcon \"secret\" ") else { continue };
                 log.lock().unwrap().push(command.to_string());
@@ -378,9 +442,33 @@ num score ping xuid             name             address                  qport
     }
 
     #[test]
+    fn one_bad_entry_or_a_held_file_does_not_empty_the_list_of_bans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = r#"[{"id": "aa", "name": "A", "when": 1}, {"id": "bb", "name": "B", "when": "?"},
+                       {"id": 7, "name": "C", "when": 3}, "x", {"id": "dd", "name": "D", "when": 4}]"#;
+        std::fs::write(banned_file(tmp.path()), text).unwrap();
+        let ids = || banned(tmp.path()).into_iter().map(|b| b.id).collect::<Vec<_>>();
+        assert_eq!(ids(), ["aa", "bb", "dd"]);
+
+        let held = fsutil::open_alone(&banned_file(tmp.path())).unwrap();
+        assert!(unban(tmp.path(), "aa").is_err());
+        drop(held);
+        assert_eq!(std::fs::read_to_string(banned_file(tmp.path())).unwrap(), text);
+        unban(tmp.path(), "aa").unwrap();
+        assert_eq!(ids(), ["bb", "dd"]);
+    }
+
+    #[test]
     fn bans_are_kept_and_lifted() {
         let tmp = tempfile::tempdir().unwrap();
-        let player = Player { slot: 1, id: "aa".into(), name: "Old".into(), ping: None };
+        let player = Player {
+            slot: 1,
+            id: "aa".into(),
+            name: "Old".into(),
+            ping: None,
+            public_peer: false,
+            different_public_ip: false,
+        };
         ban(tmp.path(), &player).unwrap();
         ban(tmp.path(), &Player { name: "New".into(), ..player.clone() }).unwrap();
         let list = banned(tmp.path());

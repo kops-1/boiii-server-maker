@@ -1,7 +1,7 @@
 //! Setup tab: the checklist, getting the server files, and folder choices.
 
 use crate::actions::Action;
-use crate::i18n::t;
+use crate::i18n::{t, tlf};
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, App};
@@ -82,11 +82,11 @@ impl App {
                 actions.push(Action::Setup);
             }
             let again = button_if(ui, idle, icons::REFRESH, "Check again");
-            if again.on_hover_text("Also with F5, on every page").clicked() {
+            if again.on_hover("Also with F5, on every page").clicked() {
                 actions.push(Action::Refresh);
             }
             let repair = button_if(ui, idle && !self.running(), icons::REPAIR, "Repair files");
-            if repair.on_hover_text(REPAIR_HINT).clicked() {
+            if repair.on_hover(REPAIR_HINT).clicked() {
                 actions.push(Action::Repair);
             }
             if self.settings.guide_done && button(ui, icons::STAR, "First steps").clicked() {
@@ -113,7 +113,7 @@ impl App {
             let login = egui::TextEdit::singleline(&mut self.settings.steam_user)
                 .desired_width(220.0)
                 .hint_text(example("Steam login name"));
-            named(ui.add(login), "Steam login name");
+            field(ui, true, login, "Steam login name");
             if button_if(ui, idle, icons::CONSOLE, "Download with steamcmd").clicked() {
                 actions.push(Action::Steamcmd);
             }
@@ -124,14 +124,14 @@ impl App {
         let idle = self.busy.is_none();
         let server_dir = &self.discovery.server_dir;
         let mut row = |ui: &mut egui::Ui, name: &str, dir: Option<&std::path::PathBuf>, change: Action| {
-            ui.label(t(name));
+            label(ui, name);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let open = button_if(ui, dir.is_some_and(|d| d.is_dir()), icons::OPEN, "Open");
-                if named(open, &format!("Open the folder: {name}")).clicked() {
+                if named(open, &tlf("Open the folder: {}", &[name])).clicked() {
                     actions.push(Action::Open(dir.cloned().unwrap_or_default()));
                 }
                 let choose = button_if(ui, idle, icons::FOLDER, "Change");
-                if named(choose, &format!("Change the folder: {name}")).clicked() {
+                if named(choose, &tlf("Change the folder: {}", &[name])).clicked() {
                     actions.push(change);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -155,7 +155,7 @@ impl App {
 fn checklist_row(ui: &mut egui::Ui, check: &Check) {
     let (icon, color, label) = check_badge(check.state);
     icon_label(ui, icon, label, 13.5, color);
-    ui.label(RichText::new(check.name).strong());
-    ui.add(egui::Label::new(RichText::new(&check.detail).color(MUTED).size(13.5)).wrap());
+    named(ui.label(RichText::new(line(check.name)).strong()), check.name);
+    wrapped(ui, &check.detail, 13.5, MUTED);
     ui.end_row();
 }

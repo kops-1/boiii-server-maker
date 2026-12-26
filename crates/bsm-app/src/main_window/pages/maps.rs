@@ -1,6 +1,7 @@
 //! Pictures of maps, and the gallery to choose one from.
 
 use crate::background::Message;
+use crate::i18n::{name, tlf};
 use crate::theme::*;
 use crate::widgets::*;
 use crate::{icons, thumbs, App};
@@ -127,7 +128,7 @@ impl App {
                         Picker::Map => "Choose a map",
                         Picker::Rotation => "Add maps to the rotation",
                     };
-                    ui.label(RichText::new(title).size(20.0).strong().color(Color32::WHITE));
+                    ui.label(RichText::new(line(title)).size(20.0).strong().color(Color32::WHITE));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if picker == Picker::Rotation {
                             close |= big_button(ui, icons::DONE, "Done", ACCENT_BUTTON, true).clicked();
@@ -137,7 +138,7 @@ impl App {
                         let search = egui::TextEdit::singleline(&mut self.map_search)
                             .desired_width(240.0)
                             .hint_text(example("Search"));
-                        let search = named(ui.add(search), "Search the maps");
+                        let search = field(ui, true, search, "Search the maps");
                         enter = search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         if ctx.memory(|m| m.focused().is_none()) {
                             search.request_focus();
@@ -218,8 +219,10 @@ impl App {
         times: usize,
     ) -> egui::Response {
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-        let kind = if map.kind == Kind::WorkshopMap { ", Workshop map" } else { "" };
-        let words = format!("{}{kind}", map.title);
+        let words = match map.kind {
+            Kind::WorkshopMap => tlf("{}, Workshop map", &[&map.title]),
+            _ => map.title.clone(),
+        };
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, chosen, &words)
         });
@@ -237,8 +240,11 @@ impl App {
         let painter = ui.painter();
         let corners = Rounding { nw: 0.0, ne: 0.0, ..rounding };
         painter.rect_filled(strip, corners, Color32::from_black_alpha(175));
-        let mut title =
-            egui::text::LayoutJob::simple_singleline(map.title.clone(), FontId::proportional(14.0), INK);
+        let mut title = egui::text::LayoutJob::simple_singleline(
+            line(&name(&map.title)),
+            FontId::proportional(14.0),
+            INK,
+        );
         title.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 20.0);
         let title = painter.layout_job(title);
         painter.galley(strip.left_center() + egui::vec2(10.0, -title.rect.height() / 2.0), title, INK);
@@ -264,7 +270,7 @@ impl App {
             let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(place));
             chip(&mut corner, icons::MOD, "Workshop", INK);
         }
-        response.on_hover_text(&map.title).on_hover_cursor(egui::CursorIcon::PointingHand)
+        response.on_hover(&name(&map.title)).on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     /// Hosts this map from now on.
@@ -276,7 +282,7 @@ impl App {
 
     fn add_to_rotation(&mut self, map: &str) {
         if self.settings.rotation.len() >= MAX_ROTATION {
-            self.toast(format!("A rotation holds up to {MAX_ROTATION} maps"));
+            self.toast(tlf("A rotation holds up to {} maps", &[&MAX_ROTATION.to_string()]));
             return;
         }
         let rotation = &mut self.settings.rotation;

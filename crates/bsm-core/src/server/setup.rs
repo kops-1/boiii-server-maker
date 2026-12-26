@@ -30,7 +30,7 @@ pub(super) fn is_static_game_file(path: &Path) -> bool {
     }
     matches!(
         path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
-        Some("ff" | "fd" | "xpak" | "exe" | "dll" | "bmp")
+        Some("ff" | "fd" | "xpak" | "exe" | "dll" | "bmp" | "sabs" | "sabl")
     )
 }
 
@@ -52,7 +52,15 @@ pub fn damaged_files(env: &Env, map_file: Option<&Path>) -> Vec<PathBuf> {
 pub fn map_file(env: &Env, sel: &Selection) -> PathBuf {
     match sel.map.kind {
         content::Kind::OfficialMap => env.zone_dir().join(format!("{}.ff", sel.map.name)),
-        _ => sel.map.path.join(format!("{}.ff", sel.map.name)),
+        // Through the link, which can lead to a folder of the user's choice.
+        _ => {
+            let file = content::server_link(&env.server_dir, &sel.map).join(sel.map.main_file());
+            if file.is_file() {
+                file
+            } else {
+                sel.map.path.join(sel.map.main_file())
+            }
+        }
     }
 }
 
@@ -88,7 +96,7 @@ impl<'a> Progress<'a> {
 }
 
 /// The Zombies files of the game, as (in the game, in the server folder).
-fn zombies_files(env: &Env) -> Vec<(PathBuf, PathBuf)> {
+pub(super) fn zombies_files(env: &Env) -> Vec<(PathBuf, PathBuf)> {
     let Some(game_zone) = env.game_dir.as_ref().map(|g| g.join("zone")) else { return Vec::new() };
     let names = list_zm_files(&game_zone);
     names.iter().map(|n| (game_zone.join(n), env.zone_dir().join(n))).collect()
@@ -115,8 +123,13 @@ pub(crate) fn need_room(folder: &Path, needed: u64, free: Option<u64>) -> Result
 }
 
 /// An error if setup cannot get the server files into place, because they are
-/// nowhere on this PC, or not completely.
+/// nowhere on this PC, or not completely. The game comes first: without it,
+/// these 5 GB are of no use.
 pub fn server_files_at_hand(env: &Env) -> Result<()> {
+    let missing = missing_required(&env.zone_dir());
+    if env.game_dir.is_none() && !missing.is_empty() {
+        return Err(need_game(&missing));
+    }
     if env.has_server_files() {
         return Ok(());
     }
@@ -174,7 +187,11 @@ pub fn ensure_server_files(env: &Env, opts: SetupOptions, log: &dyn Fn(&str)) ->
         need_room(&env.server_dir, needed, fsutil::free_space(&env.server_dir))?;
     }
     let mut progress = Progress::new(server_bytes, log);
-    let verify: Option<&dyn Fn(&Path) -> bool> = if opts.repair { Some(&is_static_game_file) } else { None };
+    // Behind a link the sounds are those of the game, and not to be written to.
+    let snd = src.join("zone").join("snd");
+    let snd_linked = fsutil::is_reparse_point(&env.zone_dir().join("snd"));
+    let must_match = |file: &Path| is_static_game_file(file) && !(snd_linked && file.starts_with(&snd));
+    let verify: Option<&dyn Fn(&Path) -> bool> = if opts.repair { Some(&must_match) } else { None };
     let stats = fsutil::copy_tree(src, &env.server_dir, verify, &mut |p, bytes| progress.step(p, bytes))?;
     for w in &stats.warnings {
         log(&format!("  note: {w}"));
@@ -335,14 +352,25 @@ pub fn copy_zombies_files(env: &Env, opts: SetupOptions, log: &dyn Fn(&str)) -> 
     }
     let missing = missing_required(&zone);
     if !missing.is_empty() {
-        let msg = format!("Zombies files missing in the server folder: {}.", missing.join(", "));
+        let msg = zombies_files_missing(&missing);
         return Err(match env.game_dir {
             Some(_) if steam::unfinished_app(&env.libraries, steam::APP_BO3).is_some() => Error::Other(format!("{msg} Steam has not finished installing Black Ops III yet. Look at Downloads in Steam, wait until it is done, then try again.")),
             Some(_) => Error::Other(format!("{msg} Verify the Black Ops III files in Steam (Properties > Installed Files) and make sure Zombies is installed.")),
-            None => Error::NeedGame(format!("{msg} Black Ops III was not found on this PC: install it in Steam or choose its folder.")),
+            None => need_game(&missing),
         });
     }
     Ok(())
+}
+
+fn zombies_files_missing(missing: &[&str]) -> String {
+    format!("Zombies files missing in the server folder: {}.", missing.join(", "))
+}
+
+fn need_game(missing: &[&str]) -> Error {
+    Error::NeedGame(format!(
+        "{} Black Ops III was not found on this PC: install it in Steam or choose its folder.",
+        zombies_files_missing(missing)
+    ))
 }
 
 /// Sound banks every Zombies map loads.
@@ -351,10 +379,16 @@ const ZM_COMMON_SOUNDS: [&str; 3] = ["zm_common", "zm_levelcommon", "zm_patch"];
 /// The dedicated server brings its own `zone\snd` folder, which has only the
 /// common banks; a map whose banks are missing stops loading with "sound bank
 /// ... failed to load". This copies the game's banks for the maps the server
-/// plays (and the common ones) when they are missing or zero-filled there.
+/// plays when they are missing or not the same there, and the common ones when
+/// they are missing or zero-filled.
 /// When `snd` is a link, nothing is copied into the folder it leads to: if
 /// banks are missing there, the link is made to lead to the game's folder.
 pub fn ensure_map_sounds(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
+    map_sounds(env, false, log)
+}
+
+/// `repair`: compares all of the content of the maps' banks, not only size and end.
+fn map_sounds(env: &Env, repair: bool, log: &dyn Fn(&str)) -> Result<()> {
     let Some(game) = &env.game_dir else { return Ok(()) };
     let src = game.join("zone").join("snd");
     let dst = env.zone_dir().join("snd");
@@ -363,15 +397,22 @@ pub fn ensure_map_sounds(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
         return Ok(());
     }
     let mut wanted: Vec<String> = ZM_COMMON_SOUNDS.iter().map(|s| s.to_string()).collect();
-    for map in env.settings.play_list() {
+    for map in env.settings.play_list().into_iter().chain(map_of_the_save(env)) {
         let map = map.to_ascii_lowercase();
         wanted.push(format!("{map}_patch"));
         wanted.push(map);
     }
     if linked {
-        return if lacks_sounds(&src, &dst, &wanted) { relink_sounds(&src, &dst, log) } else { Ok(()) };
+        if fsutil::link_target(&dst).is_some_and(|to| norm(&to) == norm(&src)) {
+            return Ok(());
+        }
+        return if lacks_sounds(&src, &dst, &wanted, repair) {
+            relink_sounds(&src, &dst, log)
+        } else {
+            Ok(())
+        };
     }
-    let (copied, bytes) = copy_zm_sounds(&src, &dst, &wanted, log)?;
+    let (copied, bytes) = copy_zm_sounds(&src, &dst, &wanted, repair, log)?;
     if copied > 0 {
         log(&format!("Zombies sound files: {copied} copied ({}).", fsutil::size_text(bytes)));
     }
@@ -379,18 +420,31 @@ pub fn ensure_map_sounds(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
 }
 
 /// Whether a bank in `src` (and its language folders) that is in `wanted` is
-/// missing or zero-filled in `dst`.
-fn lacks_sounds(src: &Path, dst: &Path, wanted: &[String]) -> bool {
+/// missing or zero-filled in `dst`, or one of a map that has another size there
+/// (with `repair`: other content).
+fn lacks_sounds(src: &Path, dst: &Path, wanted: &[String], repair: bool) -> bool {
     fs::read_dir(src).into_iter().flatten().flatten().any(|entry| {
         let Ok(kind) = entry.file_type() else { return false };
         let (from, to) = (entry.path(), dst.join(entry.file_name()));
         if kind.is_dir() {
-            return lacks_sounds(&from, &to, wanted);
+            return lacks_sounds(&from, &to, wanted, repair);
         }
-        kind.is_file()
-            && is_wanted_bank(&entry.file_name(), wanted)
-            && (!to.is_file() || (fsutil::looks_zeroed(&to) && !fsutil::looks_zeroed(&from)))
+        if !kind.is_file() || !is_wanted_bank(&entry.file_name(), wanted) {
+            return false;
+        }
+        let size = |file: &Path| fs::metadata(file).map(|m| m.len()).ok();
+        let another =
+            || size(&from) != size(&to) || (repair && !fsutil::files_equal(&from, &to).unwrap_or(true));
+        !to.is_file()
+            || (!fsutil::looks_zeroed(&from)
+                && (fsutil::looks_zeroed(&to) || (!is_common_bank(&entry.file_name()) && another())))
     })
+}
+
+/// The dedicated server has common banks of its own, which need not be the
+/// ones of the game.
+fn is_common_bank(name: &std::ffi::OsStr) -> bool {
+    is_wanted_bank(name, &ZM_COMMON_SOUNDS.map(String::from))
 }
 
 /// Makes the link `dst` lead to `src`. It can still lead to a copy of the
@@ -401,7 +455,7 @@ fn relink_sounds(src: &Path, dst: &Path, log: &dyn Fn(&str)) -> Result<()> {
     io_ctx(fs::remove_dir(dst), "remove the old link", dst)?;
     match fsutil::make_junction(src, dst) {
         Ok(()) => log(&format!(
-            "The server's sound folder was a link to {}, where sounds of the map are missing. It leads to {} now.",
+            "The server's sound folder was a link to {}, where sounds of the map are missing or of another version. It leads to {} now.",
             before.as_deref().unwrap_or(Path::new("another folder")).display(),
             src.display()
         )),
@@ -423,9 +477,15 @@ fn is_wanted_bank(name: &std::ffi::OsStr, wanted: &[String]) -> bool {
 }
 
 /// Copies the banks in `src` (and its language folders) whose name before the
-/// first dot is in `wanted`, when missing or zero-filled in `dst`. Files the
-/// server already has are left alone. Returns (files copied, bytes).
-fn copy_zm_sounds(src: &Path, dst: &Path, wanted: &[String], log: &dyn Fn(&str)) -> Result<(u32, u64)> {
+/// first dot is in `wanted`, when missing or zero-filled in `dst`, and those of
+/// maps also when they differ. Returns (files copied, bytes).
+fn copy_zm_sounds(
+    src: &Path,
+    dst: &Path,
+    wanted: &[String],
+    repair: bool,
+    log: &dyn Fn(&str),
+) -> Result<(u32, u64)> {
     let (mut copied, mut bytes) = (0u32, 0u64);
     for entry in fs::read_dir(src).into_iter().flatten().flatten() {
         let Ok(kind) = entry.file_type() else { continue };
@@ -433,19 +493,21 @@ fn copy_zm_sounds(src: &Path, dst: &Path, wanted: &[String], log: &dyn Fn(&str))
         let from = entry.path();
         let to = dst.join(&name);
         if kind.is_dir() {
-            let (c, b) = copy_zm_sounds(&from, &to, wanted, log)?;
+            let (c, b) = copy_zm_sounds(&from, &to, wanted, repair, log)?;
             copied += c;
             bytes += b;
         } else if kind.is_file() && is_wanted_bank(&name, wanted) {
             let present = to.is_file();
-            if present && !fsutil::looks_zeroed(&to) {
+            let zeroed = present && fsutil::looks_zeroed(&to);
+            // A damaged bank of the game is not worth it either.
+            if present && !zeroed && (is_common_bank(&name) || fsutil::looks_zeroed(&from)) {
                 continue;
             }
             let len = fs::metadata(&from).map(|m| m.len()).unwrap_or(0);
-            if fsutil::copy_if_different(&from, &to, present, &mut |_| {})? {
+            if fsutil::copy_if_different(&from, &to, repair || zeroed, &mut |_| {})? {
                 log(&format!(
                     "  {} sound {} ({})",
-                    if present { "replaced damaged" } else { "copied" },
+                    if present { "replaced" } else { "copied" },
                     name.to_string_lossy(),
                     fsutil::size_text(len)
                 ));
@@ -455,6 +517,56 @@ fn copy_zm_sounds(src: &Path, dst: &Path, wanted: &[String], log: &dyn Fn(&str))
         }
     }
     Ok((copied, bytes))
+}
+
+/// The map of the saved game that this start goes on with. A save can only be
+/// loaded on its own map.
+fn map_of_the_save(env: &Env) -> Option<String> {
+    let slot = &env.settings.continue_save;
+    let save = crate::saves::list(&env.server_dir).into_iter().find(|save| save.slot == *slot)?;
+    // Without the menu's script nothing is loaded.
+    let out = config::is_out(&left_out::list(&env.data_dir, &env.settings), &Part::Menu);
+    (!out).then(|| save.map.to_lowercase())
+}
+
+/// Puts the map of a saved game first, for this one start. The rotation goes on
+/// after it.
+fn begin_with_the_save(
+    env: &Env,
+    found: &Content,
+    sel: Selection,
+    map: &str,
+    log: &dyn Fn(&str),
+) -> Result<Selection> {
+    let saved = content::select(found, map, "")?.map;
+    let mut all: Vec<content::Item> = sel.all_maps().cloned().collect();
+    log(&format!("The saved game is on {}, so this start begins there.", saved.label()));
+    let now = rotation_index(env) % all.len();
+    // A map can be in the rotation twice: then it is the one that was played.
+    let at =
+        if all[now].name == saved.name { Some(now) } else { all.iter().position(|m| m.name == saved.name) };
+    let by_tool = tool_rotates(&sel);
+    match at {
+        Some(at) if by_tool => {
+            set_rotation_index(env, at)?;
+            return Ok(sel);
+        }
+        Some(at) => all.rotate_left(at),
+        // The game can only go on from one of its own maps, see `tool_rotates`.
+        None if all.len() > 1 && !by_tool && saved.kind == content::Kind::OfficialMap => all.insert(0, saved),
+        None => {
+            if all.len() > 1 {
+                log(if by_tool {
+                    "It is not in the rotation, which goes on after this game."
+                } else {
+                    "It is not in the rotation, which goes on when the server is started again."
+                });
+            }
+            all = vec![saved];
+        }
+    }
+    let first = all.remove(0);
+    Ok(Selection { map: first, more: all, ..sel })
 }
 
 /// Finds the chosen map and mod and links all workshop content into the
@@ -471,6 +583,9 @@ pub fn prepare_content(env: &Env, log: &dyn Fn(&str)) -> Result<Selection> {
     let mut sel = content::select_list(&found, &env.settings.play_list(), &env.settings.mod_id)?;
     for name in &sel.missing {
         log(&format!("The map {name} of the rotation is not on this PC any more, so it is left out."));
+    }
+    if let Some(map) = map_of_the_save(env) {
+        sel = begin_with_the_save(env, &found, sel, &map, log)?;
     }
     if !sel.more.is_empty() {
         log(&format!(
@@ -519,11 +634,9 @@ pub fn write_config(env: &Env, sel: &Selection, log: &dyn Fn(&str)) -> Result<St
     io_ctx(fs::write(&path, text), "write", &path)?;
     let custom = zone.join(CUSTOM_CFG_NAME);
     if !custom.exists() || wiped_text(&custom) {
-        io_ctx(
-            fs::write(&custom, "// Your own server settings. Boiii Server Maker never overwrites this file.\n// Example:  set scr_firstGumFree \"0\"\n"),
-            "write",
-            &custom,
-        )?;
+        fsutil::write_whole(&custom, "// Your own server settings. Boiii Server Maker never overwrites this file.\n// Example:  set scr_firstGumFree \"0\"\n")?;
+    } else if let Some(why) = unreadable_config(env) {
+        log(&format!("WARNING: {why}"));
     }
     log(&format!(
         "Config written: {} (map {}, port {})",
@@ -542,13 +655,48 @@ pub(super) fn damaged_error(damaged: &[PathBuf]) -> Error {
     ))
 }
 
-/// True if a small text file this tool wrote has been wiped (contains zero bytes).
+/// True if a small text file has been wiped by a power cut: nothing but zero
+/// bytes. Single ones say nothing, a text in UTF-16 has them too.
 pub(super) fn wiped_text(path: &Path) -> bool {
-    fs::read(path).map(|b| b.contains(&0)).unwrap_or(false)
+    fs::read(path).is_ok_and(|b| !b.is_empty() && b.iter().all(|b| *b == 0))
 }
 
-/// Runs all setup steps. Safe to run again at any time: finished steps are
-/// detected and skipped.
+/// Why BOIII does not read the user's own settings, if it does not. Windows
+/// PowerShell adds lines in UTF-16, and Notepad can save a file that way. For
+/// the game, a text ends at the first zero byte.
+pub(super) fn unreadable_config(env: &Env) -> Option<String> {
+    let path = env.zone_dir().join(CUSTOM_CFG_NAME);
+    let text = fs::read(&path).ok()?;
+    let utf16 = text.contains(&0) || text.starts_with(b"\xFF\xFE") || text.starts_with(b"\xFE\xFF");
+    (utf16 && !wiped_text(&path)).then(|| {
+        format!(
+            "BOIII cannot read all of your own settings in {}, because the file or a part of it is saved as \
+             UTF-16. Open it in Notepad, remove what looks odd, and save it with File > Save as, Encoding: UTF-8.",
+            path.display()
+        )
+    })
+}
+
+/// BOIII can launch without this file but cannot start a game.
+pub(super) fn ensure_playlist(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
+    let relative = Path::new("machinecfg").join("playlists.info");
+    let target = env.server_dir.join(&relative);
+    let present = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0);
+    if present(&target) {
+        return Ok(());
+    }
+    let source = env.steam_server_dir.as_ref().map(|root| root.join(&relative));
+    let Some(source) = source.filter(|p| present(p)) else {
+        return Err(Error::other("Missing machinecfg/playlists.info. Verify the Black Ops III Unranked Dedicated Server files in Steam and start again."));
+    };
+    let folder = env.server_dir.join("machinecfg");
+    io_ctx(fs::create_dir_all(&folder), "create", &folder)?;
+    fsutil::copy_file(&source, &target, &mut |_| {})?;
+    log("Restored playlists.info from the Steam dedicated server.");
+    Ok(())
+}
+
+/// Runs all setup steps, skipping finished work.
 pub fn run_setup(env: &Env, opts: SetupOptions, log: &dyn Fn(&str)) -> Result<()> {
     log(&format!("Server folder: {}", env.server_dir.display()));
     if opts.repair && status(env).state != State::Stopped {
@@ -559,7 +707,7 @@ pub fn run_setup(env: &Env, opts: SetupOptions, log: &dyn Fn(&str)) -> Result<()
     ensure_server_files(env, opts, log)?;
     ensure_client(env, opts, log)?;
     copy_zombies_files(env, opts, log)?;
-    ensure_map_sounds(env, log)?;
+    map_sounds(env, opts.repair, log)?;
     let sel = prepare_content(env, log)?;
     let damaged = damaged_files(env, Some(&map_file(env, &sel)));
     if !damaged.is_empty() {
@@ -578,7 +726,40 @@ pub fn run_setup(env: &Env, opts: SetupOptions, log: &dyn Fn(&str)) -> Result<()
 }
 
 pub(super) fn fetch_boiii_files(env: &Env, log: &dyn Fn(&str)) -> Result<()> {
-    boiii_files::fetch_if_missing(&env.boiii_dir, &env.data_dir.join("tmp"), log)
+    let own = env.server_dir.join(LOBBY_SCRIPT_REL);
+    let own = own.is_file() && !wiped_text(&own);
+    boiii_files::fetch_if_missing(&env.boiii_dir, &env.data_dir.join("tmp"), own, log)?;
+    remove_old_lobby_script(env, log);
+    Ok(())
+}
+
+/// SHA-256 of the lobby script that versions before 1.0 put into the server's
+/// folder, with line ends of one and of two characters.
+const OLD_LOBBY_SCRIPT: [&str; 2] = [
+    "73a61ac7fb13fdbb24fb624ea6819f7457eba3d59dcf2bb8de73379a8bc1607c",
+    "a4b861faa144f5ccc7132b921cbd3f65fa4f0941c753f141fb2d49a5c762246f",
+];
+
+pub(super) fn is_old_lobby_script(text: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let hash: String = Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect();
+    OLD_LOBBY_SCRIPT.contains(&hash.as_str())
+}
+
+/// Takes that script away, or what a power cut has left of it, once BOIII's own
+/// is there. One that the user changed stays.
+/// It does no harm either, so an error is no reason to stop.
+fn remove_old_lobby_script(env: &Env, log: &dyn Fn(&str)) {
+    let old = env.server_dir.join(LOBBY_SCRIPT_REL);
+    let ours = || fs::read(&old).is_ok_and(|text| is_old_lobby_script(&text)) || wiped_text(&old);
+    if !boiii_files::has_lobby_script(&env.boiii_dir) || !ours() || fs::remove_file(&old).is_err() {
+        return;
+    }
+    // Its folders too, if nothing else is in them.
+    for folder in old.ancestors().skip(1).take(2) {
+        let _ = fs::remove_dir(folder);
+    }
+    log("The old lobby script was removed from the server folder: BOIII brings its own.");
 }
 
 /// Unpacks a BOIII data archive (such as `boiii-server-files.zip`) into

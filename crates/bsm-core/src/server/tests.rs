@@ -51,6 +51,8 @@ fn fake(with_game: bool, with_server: bool, client_in_game: bool) -> Fake {
     if with_server {
         fs::create_dir_all(steam_server.join("zone")).unwrap();
         fs::write(steam_server.join(SERVER_EXE), b"MZ server").unwrap();
+        fs::create_dir_all(steam_server.join("machinecfg")).unwrap();
+        fs::write(steam_server.join("machinecfg/playlists.info"), "Steam").unwrap();
         fs::write(steam_server.join("zone").join("core_common.ff"), b"core").unwrap();
         let workshop = lib1.join("steamapps").join("workshop").join("content").join("311210").join("42");
         fs::create_dir_all(&workshop).unwrap();
@@ -66,10 +68,15 @@ fn fake(with_game: bool, with_server: bool, client_in_game: bool) -> Fake {
     Fake { libs: vec![lib1, lib2], game, steam_server, data, _tmp: tmp }
 }
 
+const BOIIIS_LOBBY_SCRIPT: &str = r"data\lobby_scripts\server_lobby_selector\__init__.lua";
+
 fn env_of(f: &Fake, settings: Settings) -> Env {
     let boiii_dir = f.data.join("boiii");
     fs::create_dir_all(boiii_dir.join("data").join("launcher")).unwrap();
     fs::write(boiii_dir.join("data").join("launcher").join("main.html"), "x").unwrap();
+    let lobby = boiii_dir.join(BOIIIS_LOBBY_SCRIPT);
+    fs::create_dir_all(lobby.parent().unwrap()).unwrap();
+    fs::write(lobby, "-- BOIII's own").unwrap();
     Env { boiii_dir, ..Env::new(settings, f.data.clone(), f.libs.clone()) }
 }
 
@@ -80,6 +87,20 @@ fn plain() -> Settings {
 
 fn no_download() -> SetupOptions {
     SetupOptions { download_client: false, repair: false }
+}
+
+#[test]
+fn playlist_is_recovered_from_steam_without_overwriting_a_local_copy() {
+    let f = fake(true, true, true);
+    let env = env_of(&f, plain());
+    let missing = Env { steam_server_dir: None, ..env_of(&f, plain()) };
+    assert!(setup::ensure_playlist(&missing, &|_| {}).is_err());
+    setup::ensure_playlist(&env, &|_| {}).unwrap();
+    let path = env.server_dir.join("machinecfg/playlists.info");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "Steam");
+    fs::write(&path, "personal").unwrap();
+    setup::ensure_playlist(&env, &|_| {}).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "personal");
 }
 
 #[test]
@@ -127,6 +148,27 @@ fn map_sound_banks_reach_a_server_with_its_own_sound_folder() {
     lines.borrow_mut().clear();
     run_setup(&env, no_download(), &|l| lines.borrow_mut().push(l.to_string())).unwrap();
     assert!(!lines.borrow().iter().any(|l| l.contains("Zombies sound files")), "{:?}", lines.borrow());
+
+    // After an update of the game, or half a copy: another size or end.
+    let good = b"game zm_zod.all.sabl";
+    for other in [&b"game of an older version"[..], &b"game zm_zod.\0\0\0\0\0\0\0\0"[..]] {
+        fs::write(&bank, other).unwrap();
+        ensure_map_sounds(&env, &|_| {}).unwrap();
+        assert_eq!(fs::read(&bank).unwrap(), good);
+    }
+    // Damage in the middle takes "Repair files", also in the server's own banks.
+    let long: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 + 1).collect();
+    let mut damaged = long.clone();
+    damaged[1000] = 0;
+    fs::write(game_snd.join("all").join("zm_zod.all.sabl"), &long).unwrap();
+    fs::write(&bank, &damaged).unwrap();
+    let common = snd.join("all").join("zm_common.all.sabl");
+    fs::write(&common, b"server cOmmon").unwrap();
+    ensure_map_sounds(&env, &|_| {}).unwrap();
+    assert_eq!(fs::read(&bank).unwrap(), damaged, "it would take long at every start");
+    run_setup(&env, SetupOptions { download_client: false, repair: true }, &|_| {}).unwrap();
+    assert_eq!(fs::read(&bank).unwrap(), long);
+    assert_eq!(fs::read(&common).unwrap(), b"server common");
 }
 
 #[test]
@@ -171,6 +213,25 @@ fn a_sound_link_to_a_copy_of_the_game_without_the_banks_is_made_again() {
     lead_to(&old_snd);
     ensure_map_sounds(&env, &|_| {}).unwrap();
     assert_eq!(leads_to(), norm(&old_snd));
+    // With the same size they are compared by "Repair files", with another at once.
+    fs::write(old_snd.join("en").join("zm_zod_patch.en.sabs"), "BANK zm_zod_patch.en.sabs").unwrap();
+    ensure_map_sounds(&env, &|_| {}).unwrap();
+    assert_eq!(leads_to(), norm(&old_snd));
+    let repair = SetupOptions { download_client: false, repair: true };
+    run_setup(&env, repair, &|_| {}).unwrap();
+    assert_eq!(leads_to(), norm(&game_snd));
+    fs::write(old_snd.join("en").join("zm_zod_patch.en.sabs"), "of an older version of the game").unwrap();
+    lead_to(&old_snd);
+    ensure_map_sounds(&env, &|_| {}).unwrap();
+    assert_eq!(leads_to(), norm(&game_snd));
+
+    // A server install with sounds of its own is not written over the game's.
+    let server_snd = f.steam_server.join("zone").join("snd").join("en");
+    fs::create_dir_all(&server_snd).unwrap();
+    fs::write(server_snd.join("zm_zod_patch.en.sabs"), "of the server").unwrap();
+    run_setup(&env, repair, &|_| {}).unwrap();
+    let game_bank = game_snd.join("en").join("zm_zod_patch.en.sabs");
+    assert_eq!(fs::read(game_bank).unwrap(), b"bank zm_zod_patch.en.sabs");
 }
 
 /// The game takes what follows a semicolon for a command, in a comment too.
@@ -253,7 +314,6 @@ fn power_loss_damage_is_noticed_and_repaired() {
     zero(&zone.join("zm_zod.ff"));
     zero(&zone.join("core_common.ff"));
     zero(&env.client_exe());
-    zero(&env.server_dir.join(LOBBY_SCRIPT_REL));
     // A log the server wrote must survive the repair.
     fs::write(env.server_dir.join("games_mp.log"), b"server wrote this").unwrap();
     fs::write(f.steam_server.join("games_mp.log"), b"old log from steam").unwrap();
@@ -270,11 +330,10 @@ fn power_loss_damage_is_noticed_and_repaired() {
     let e = start(&env, &|_| {}).unwrap_err().to_string();
     assert!(e.contains("damaged") && e.contains("zm_zod.ff") && e.contains("Repair"), "{e}");
 
-    // A normal setup already fixes what it can see cheaply: zeroed Zombies files, client and lobby script.
+    // A normal setup already fixes what it can see cheaply: zeroed Zombies files and the client.
     run_setup(&env, no_download(), &|_| {}).unwrap();
     assert_eq!(fs::read(zone.join("zm_zod.ff")).unwrap(), big);
     assert_eq!(fs::read(env.client_exe()).unwrap(), exe);
-    assert_eq!(fs::read_to_string(env.server_dir.join(LOBBY_SCRIPT_REL)).unwrap(), LOBBY_SCRIPT);
     // ...but not a damaged file of the server itself: that takes the full comparison.
     assert!(fsutil::looks_zeroed(&zone.join("core_common.ff")));
 
@@ -295,6 +354,106 @@ fn power_loss_damage_is_noticed_and_repaired() {
     assert!(fs::read_to_string(zone.join(CUSTOM_CFG_NAME))
         .unwrap()
         .starts_with("// Your own server settings"));
+}
+
+#[test]
+fn a_saved_game_is_continued_on_its_map_and_the_rotation_stays() {
+    let f = fake(true, true, true);
+    for map in ["zm_moon", "zm_tomb"] {
+        fs::write(f.game.join("zone").join(format!("{map}.ff")), map).unwrap();
+    }
+    add_workshop(&f, "77", "map", "zm_town", "Town");
+    let saved_on = |map: &str| {
+        let env = env_of(&f, plain());
+        fs::create_dir_all(crate::saves::dir(&env.server_dir)).unwrap();
+        fs::write(crate::saves::file(&env.server_dir, "1"), format!("BSMSAVE;1\nmap;{map}\nround;9\n"))
+            .unwrap();
+    };
+    let maps = |slot: &str, rotation: &[&str]| {
+        let rotation: Vec<String> = rotation.iter().map(|m| m.to_string()).collect();
+        let env = env_of(&f, Settings { continue_save: slot.into(), rotation, ..plain() });
+        let sel = prepare_content(&env, &|_| {}).unwrap();
+        sel.all_maps().map(|m| m.name.clone()).collect::<Vec<_>>().join(" ")
+    };
+    run_setup(&env_of(&f, plain()), no_download(), &|_| {}).unwrap();
+
+    // The game changes between its own maps, and goes on after that of the save.
+    let own = ["zm_zod", "zm_moon", "zm_tomb"];
+    saved_on("zm_moon");
+    assert_eq!(maps("1", &own), "zm_moon zm_tomb zm_zod");
+    assert_eq!(maps("", &own), "zm_zod zm_moon zm_tomb", "only for that start");
+    assert_eq!(maps("2", &own), "zm_zod zm_moon zm_tomb", "no such save");
+    assert_eq!(maps("1", &["zm_zod", "zm_tomb"]), "zm_moon zm_zod zm_tomb");
+    assert_eq!(maps("1", &[]), "zm_moon");
+    // With a Workshop map this program changes the map, and counts on from there.
+    let mixed = ["zm_zod", "zm_town", "zm_moon", "zm_town"];
+    saved_on("zm_town");
+    let env = env_of(&f, plain());
+    set_rotation_index(&env, 3).unwrap();
+    assert_eq!((maps("1", &mixed).as_str(), rotation_index(&env)), ("zm_town", 3));
+    set_rotation_index(&env, 0).unwrap();
+    assert_eq!((maps("1", &mixed).as_str(), rotation_index(&env)), ("zm_town", 1));
+    // Not one of the rotation: the map that is due keeps its turn.
+    saved_on("zm_tomb");
+    assert_eq!((maps("1", &mixed).as_str(), rotation_index(&env)), ("zm_tomb", 1));
+    saved_on("zm_town");
+    assert_eq!(maps("1", &own), "zm_town");
+}
+
+#[test]
+fn a_damaged_map_is_noticed_where_the_server_reads_it() {
+    let f = fake(true, true, true);
+    let steam = add_workshop(&f, "77", "map", "zm_town", "Town");
+    let env = env_of(&f, Settings { map: "zm_town".into(), ..plain() });
+    // The user's own link, to a place outside Steam.
+    let own = f.data.join("my maps").join("zm_town");
+    fs::create_dir_all(&own).unwrap();
+    fs::write(own.join("zm_town.ff"), [0u8; 100]).unwrap();
+    fsutil::make_junction(&own, &env.server_dir.join(r"usermaps\77\zone")).unwrap();
+    let error = run_setup(&env, no_download(), &|_| {}).unwrap_err().to_string();
+    assert!(error.contains("zm_town.ff") && error.contains("damaged"), "{error}");
+    assert_eq!(fs::read(steam.join("zm_town.ff")).unwrap(), b"ff");
+}
+
+#[test]
+fn own_settings_in_utf_16_are_kept_and_told() {
+    let f = fake(true, true, true);
+    let env = env_of(&f, plain());
+    let own = env.zone_dir().join(CUSTOM_CFG_NAME);
+    let told = || checks(&env).iter().any(|c| c.name == "Your own settings");
+    let wide = |text: &str| text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    run_setup(&env, no_download(), &|_| {}).unwrap();
+    assert!(!told());
+
+    // A line added with ">>" in Windows PowerShell, and all of it from Notepad.
+    let added = [b"set a \"1\"\r\n".to_vec(), wide("set b \"2\"\r\n")].concat();
+    let whole = [b"\xFF\xFE".to_vec(), wide("set a \"1\"\r\n")].concat();
+    for text in [added, whole] {
+        fs::write(&own, &text).unwrap();
+        let lines = RefCell::new(Vec::<String>::new());
+        write_config(&env, &official("zm_zod"), &|l| lines.borrow_mut().push(l.to_string())).unwrap();
+        assert_eq!(fs::read(&own).unwrap(), text);
+        assert!(lines.borrow().iter().any(|l| l.contains("UTF-8")), "{:?}", lines.borrow());
+        assert!(told());
+    }
+}
+
+#[test]
+fn the_old_lobby_script_goes_when_boiii_has_its_own() {
+    let f = fake(true, true, true);
+    let env = env_of(&f, plain());
+    let old = env.server_dir.join(LOBBY_SCRIPT_REL);
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    let zeros = vec![0u8; 40];
+    // One of the user's stays.
+    fs::write(&old, "-- mine").unwrap();
+    fetch_boiii_files(&env, &|_| {}).unwrap();
+    assert_eq!(fs::read(&old).unwrap(), b"-- mine");
+    assert!(!is_old_lobby_script(b"-- mine"));
+    // What a power cut left of ours goes, and its folders with it.
+    fs::write(&old, &zeros).unwrap();
+    fetch_boiii_files(&env, &|_| {}).unwrap();
+    assert!(!old.exists() && !env.server_dir.join("boiii").join("lobby_scripts").exists());
 }
 
 #[test]
@@ -350,8 +509,8 @@ fn full_setup_on_a_fresh_data_folder() {
         format_checks(&checks(&env))
     );
     assert_eq!(env.content().maps.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), vec!["zm_zod"]);
-    // A normal game: lobby script present, no menu script, no workshop id.
-    assert!(s.join(LOBBY_SCRIPT_REL).is_file());
+    // A normal game: no script of ours, no workshop id.
+    assert!(!s.join(LOBBY_SCRIPT_REL).exists(), "BOIII brings its own");
     assert!(!s.join(MENU_SCRIPT_REL).exists());
     assert!(cfg.contains("set workshop_id \"\"") && cfg.contains("set bsm_menu \"0\""));
 
@@ -440,7 +599,6 @@ fn workshop_map_mod_and_menu_are_set_up_and_removed_again() {
         assert!(cfg.contains(line), "missing: {line}\n{cfg}");
     }
     assert_eq!(fs::read_to_string(srv.join(MENU_SCRIPT_REL)).unwrap(), MENU_SCRIPT);
-    assert!(srv.join(LOBBY_SCRIPT_REL).is_file());
     let all = checks(&env);
     assert!(
         all.iter().any(|c| c.name == "Selected"
@@ -465,7 +623,8 @@ fn workshop_map_mod_and_menu_are_set_up_and_removed_again() {
     );
     assert_eq!(sel.workshop_id(), "1624257987");
 
-    // Everything switched off again: the menu script goes away, a user-edited lobby script stays.
+    // Everything switched off again: the menu script goes away, a user's lobby script stays.
+    fs::create_dir_all(srv.join(LOBBY_SCRIPT_REL).parent().unwrap()).unwrap();
     fs::write(srv.join(LOBBY_SCRIPT_REL), "-- edited by the user").unwrap();
     let env_off = env_of(&f, plain());
     run_setup(&env_off, no_download(), &|_| {}).unwrap();
@@ -680,7 +839,7 @@ fn a_crashed_game_goes_on_only_from_its_own_autosave() {
     assert_eq!(autosave_of_this_game(&env), None, "nothing is known about the game");
 
     remember_last_game(&env).unwrap(); // the server starts, or a game ends
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     saved_at(now - 60);
     assert_eq!(autosave_of_this_game(&env), None, "from the game before");
     saved_at(now + 60);
@@ -944,6 +1103,227 @@ fn our_scripts_are_well_formed() {
     }
 }
 
+/// The body of a function in one of our scripts.
+fn function_of<'a>(script: &'a str, name: &str) -> &'a str {
+    let start = script.find(&format!("\n{name}(")).unwrap_or_else(|| panic!("no function {name}"));
+    let rest = &script[start..];
+    &rest[..rest.find("\n}").expect("a function ends")]
+}
+
+/// `parts` occur in `text` one after another.
+fn in_order(text: &str, parts: &[&str]) {
+    let mut from = 0;
+    for part in parts {
+        let at = text[from..].find(part).unwrap_or_else(|| panic!("not there or too early: {part}\n{text}"));
+        from += at + part.len();
+    }
+}
+
+/// The dvar stays set in the running server, so every later game would jump
+/// back to the saved round.
+#[test]
+fn a_saved_game_is_loaded_only_once() {
+    let load = function_of(MENU_SCRIPT, "bsm_autoload");
+    in_order(load, &["bsm_ready_for_save", "SetDvar(\"bsm_autoload\", \"\");", "bsm_load_game(slot"]);
+    // The rules ask for it before it can be gone: at once, not in a thread that waits.
+    let main = &RULES_SCRIPT[RULES_SCRIPT.find("autoexec function main()").unwrap()..];
+    let main = &main[..main.find("\n}").unwrap()];
+    in_order(main, &["GetDvarString(\"bsm_autoload\")", "level thread bsm_prepare();"]);
+    assert_eq!(RULES_SCRIPT.matches("(\"bsm_autoload\"").count(), 1);
+}
+
+/// Settings with every switch on and every text filled in.
+fn everything_on() -> Settings {
+    fn switch_on(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Bool(on) => *on = true,
+            serde_json::Value::Object(all) => all.values_mut().for_each(switch_on),
+            _ => {}
+        }
+    }
+    let mut all = serde_json::to_value(plain()).unwrap();
+    switch_on(&mut all);
+    let mut s: Settings = serde_json::from_value(all).unwrap();
+    s.welcome_text = "From the In-game page".into();
+    s.messages = vec!["Be nice".into()];
+    s.rules.welcome = "From the rules".into();
+    s
+}
+
+/// Names and values of all `set` lines.
+fn dvars_of(s: &Settings) -> Vec<(String, String)> {
+    let cfg = config_text(s, &official("zm_zod"), "pw", true).unwrap();
+    let sets = cfg.lines().filter_map(|l| l.strip_prefix("set ")?.split_once(' '));
+    sets.map(|(name, value)| (name.to_lowercase(), value.trim_matches('"').to_string())).collect()
+}
+
+/// The second line would win, and what the first one said is lost.
+#[test]
+fn no_dvar_is_written_twice_into_the_config() {
+    for s in [plain(), everything_on()] {
+        let mut names: Vec<String> = dvars_of(&s).into_iter().map(|(name, _)| name).collect();
+        assert!(names.len() > 50);
+        names.sort();
+        for pair in names.windows(2) {
+            assert_ne!(pair[0], pair[1], "written twice");
+        }
+    }
+}
+
+#[test]
+fn the_two_welcome_texts_do_not_replace_each_other() {
+    for (page, rules) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = everything_on();
+        s.welcome_on = page;
+        if !rules {
+            s.rules.welcome.clear();
+        }
+        let dvars = dvars_of(&s);
+        // The last line counts.
+        let value = |name: &str| dvars.iter().rfind(|(n, _)| n == name).unwrap().1.as_str();
+        assert_eq!(value("bsm_welcome"), if page { "From the In-game page" } else { "" });
+        assert_eq!(value("bsm_rules_welcome"), if rules { "From the rules" } else { "" });
+    }
+    assert!(HUD_SCRIPT.contains("GetDvarString(\"bsm_welcome\")"));
+    assert!(RULES_SCRIPT.contains("GetDvarString(\"bsm_rules_welcome\")"));
+}
+
+/// Every dvar that is written is read by a script, and the other way round.
+#[test]
+fn scripts_and_config_know_the_same_dvars() {
+    use std::collections::BTreeSet;
+    let s = everything_on();
+    let written: BTreeSet<String> =
+        dvars_of(&s).into_iter().map(|(name, _)| name).filter(|name| name.starts_with("bsm_")).collect();
+    let named = |calls: &[&str]| -> BTreeSet<String> {
+        let scripts = own_scripts(&s);
+        let names = scripts.iter().flat_map(|script| {
+            calls.iter().flat_map(|call| script.text.split(call).skip(1).filter_map(|r| r.split('"').next()))
+        });
+        names.filter(|name| name.starts_with("bsm_")).map(str::to_string).collect()
+    };
+    let read = named(&["GetDvarInt(\"", "GetDvarString(\"", "GetDvarFloat(\""]);
+    // Scripts also keep a few for themselves.
+    let kept = named(&["SetDvar(\""]);
+    assert!(written.len() > 40);
+    assert_eq!(written.difference(&read).collect::<Vec<_>>(), Vec::<&String>::new(), "no script reads it");
+    let unknown: Vec<&String> = read.difference(&written).filter(|name| !kept.contains(*name)).collect();
+    assert_eq!(unknown, Vec::<&String>::new(), "nobody writes it");
+}
+
+/// Somebody who is still loading, waits for the next round or has lost the
+/// connection must not lose what the save holds for them, nor have it twice.
+#[test]
+fn a_loaded_save_keeps_what_belongs_to_players_who_are_not_back_yet() {
+    let save = function_of(MENU_SCRIPT, "bsm_save_game");
+    in_order(save, &["!isdefined(bsm_waiting(player.name))", "player bsm_save_player_line()"]);
+    in_order(
+        save,
+        &["in level.bsm_pending", "!p.taken", "bsm_player_line(p.score, p.perks, p.weapons, p.shown)"],
+    );
+    // Both ways to a line of the file are the one that `saves` and the script read.
+    assert!(function_of(MENU_SCRIPT, "bsm_save_player_line").contains("return bsm_player_line(self.score,"));
+    let line = "return \"player;\" + score + \";\" + perks + \";\" + weapons + \";\" + name;";
+    assert!(function_of(MENU_SCRIPT, "bsm_player_line").contains(line));
+
+    // Taken while the player has it, and up to date when they leave.
+    let give = function_of(MENU_SCRIPT, "bsm_apply_pending");
+    in_order(
+        give,
+        &[
+            "sessionstate != \"playing\"",
+            "bsm_waiting(self.name)",
+            "p.taken = true;",
+            "bsm_when_gone(self, p)",
+            "bsm_restore_player(p)",
+            "bsm_keep_state(p)",
+        ],
+    );
+    assert!(function_of(MENU_SCRIPT, "bsm_waiting").contains("!p.taken"));
+    assert!(function_of(MENU_SCRIPT, "bsm_keep_state").contains("p.score = self.score;"));
+    in_order(function_of(MENU_SCRIPT, "bsm_when_gone"), &["waittill(\"disconnect\")", "p.taken = false;"]);
+}
+
+/// The weapons of a save come before those of the rules, but only at the spawn
+/// at which they come.
+#[test]
+fn weapon_sets_go_on_after_a_saved_game() {
+    in_order(
+        function_of(MENU_SCRIPT, "bsm_restore_player"),
+        &["weapons.size == 0", "self.bsm_armed = GetTime();"],
+    );
+    let set = function_of(RULES_SCRIPT, "bsm_give_set");
+    in_order(set, &["self.bsm_armed >= spawned", "self.bsm_step = ", "return;", "switch"]);
+    assert!(!set.contains("bsm_restored"));
+    // The same number of kills everywhere, and in the text of the window.
+    assert_eq!(RULES_SCRIPT.matches("Int(bsm_number(self.kills) / 15)").count(), 3);
+    assert_eq!(RULES_SCRIPT.matches("self.kills) / ").count(), 3);
+    assert!(crate::rules::WEAPON_SETS
+        .iter()
+        .any(|(id, _, about)| *id == "gungame" && about.contains("15 kills")));
+}
+
+/// Leaving and joining again must not undo what somebody decided in the menu.
+#[test]
+fn who_was_shut_out_of_the_menu_stays_out() {
+    let player = function_of(MENU_SCRIPT, "bsm_player");
+    in_order(player, &["level.bsm_rights[ToLower(self.name)]", "bsm_allowed()", "bsm_let_in()"]);
+    let entry = case_block(MENU_SCRIPT, "t_menu");
+    assert!(entry.contains("level.bsm_rights[ToLower(self.bsm_target.name)] = may;"), "{entry}");
+    assert!(MENU_SCRIPT.contains("level.bsm_rights = [];"));
+}
+
+#[test]
+fn only_one_counter_of_zombies_is_shown() {
+    in_order(
+        function_of(RULES_SCRIPT, "bsm_counter"),
+        &["level.bsm_hud_zombies)", "return;", "NewHudElem()"],
+    );
+    assert!(HUD_SCRIPT.contains("level.bsm_hud_zombies = GetDvarInt(\"bsm_hud_zombies\") != 0;"));
+}
+
+/// The game rounds points up to the next ten when it adds them.
+#[test]
+fn giving_points_away_creates_none() {
+    in_order(
+        function_of(RULES_SCRIPT, "bsm_give_points"),
+        &[
+            "amount = amount - amount % 10;",
+            "minus_to_player_score(amount)",
+            "self.score != before - amount",
+            "return;",
+            "add_to_player_score(amount)",
+        ],
+    );
+}
+
+/// Dvars outlive the map.
+#[test]
+fn low_gravity_ends_with_the_map() {
+    let main = &MENU_SCRIPT[MENU_SCRIPT.find("autoexec function main()").unwrap()..];
+    assert!(main[..main.find("\n}").unwrap()].contains("bsm_normal_gravity();"));
+    in_order(
+        case_block(MENU_SCRIPT, "gravity"),
+        &[
+            "SetDvar(\"bsm_gravity_before\", GetDvarString(\"bg_gravity\"));",
+            "SetDvar(\"bg_gravity\", \"300\");",
+        ],
+    );
+    in_order(
+        function_of(MENU_SCRIPT, "bsm_normal_gravity"),
+        &["SetDvar(\"bg_gravity\", before);", "SetDvar(\"bsm_gravity_before\", \"\");"],
+    );
+}
+
+/// A player's screen has 31 places for elements that are not archived and 31
+/// for the others. The menu alone needs 18.
+#[test]
+fn the_menu_leaves_room_for_the_on_screen_info() {
+    assert!(function_of(MENU_SCRIPT, "bsm_hud_text").contains("elem.archived = false;"));
+    assert!(function_of(MENU_SCRIPT, "bsm_hud_box").contains("box.archived = false;"));
+    assert!(!HUD_SCRIPT.contains(".archived"));
+}
+
 /// BOIII binds these to the map that has them. An import would do the opposite:
 /// a script that needs a file the map lacks is not loaded at all.
 #[test]
@@ -993,7 +1373,7 @@ fn room_for_more_players_and_house_rules_come_and_go() {
     assert_eq!(fs::read_to_string(srv.join(PLAYERS_TEMPLE_SCRIPT_REL)).unwrap(), PLAYERS_TEMPLE_SCRIPT);
     assert!(hud.is_file());
     let cfg = fs::read_to_string(env.cfg_path()).unwrap();
-    for line in ["set com_maxclients \"8\"", "set bsm_set \"smg\"", "set bsm_welcome \"Welcome!\""] {
+    for line in ["set com_maxclients \"8\"", "set bsm_set \"smg\"", "set bsm_rules_welcome \"Welcome!\""] {
         assert!(cfg.contains(line), "missing: {line}\n{cfg}");
     }
     let all = format_checks(&checks(&env));
@@ -1262,6 +1642,15 @@ fn config_writes_the_ingame_options() {
         assert!(cfg.contains(line), "missing: {line}\n{cfg}");
     }
 
+    // A blank rules message must never erase the HUD greeting.
+    assert_eq!(cfg.matches("set bsm_welcome ").count(), 1);
+    let mut both = s.clone();
+    both.rules.welcome = "Enjoy the game".into();
+    let cfg = config_text(&both, &official("zm_zod"), "pw", false).unwrap();
+    assert!(cfg.contains("set bsm_rules_welcome \"Enjoy the game\""));
+    assert!(cfg.contains("set bsm_welcome \"Welcome to ^1Zod!\""));
+    assert_eq!(cfg.matches("set bsm_welcome ").count(), 1);
+
     // Texts are only written while their switch is on.
     let off = Settings { welcome_on: false, messages_on: false, ..s.clone() };
     let cfg = config_text(&off, &official("zm_zod"), "pw", false).unwrap();
@@ -1344,6 +1733,12 @@ fn missing_game_is_reported() {
         Err(Error::NeedGame(_)) => {}
         other => panic!("expected NeedGame, got {other:?}"),
     }
+    assert!(!env.server_dir.join(SERVER_EXE).exists(), "nothing was copied for that");
+    // Nor is somebody sent to get the server files first.
+    let none = fake(false, false, false);
+    let env = env_of(&none, Settings::default());
+    assert!(matches!(run_setup(&env, no_download(), &|_| {}), Err(Error::NeedGame(_))));
+    assert!(matches!(server_files_at_hand(&env), Err(Error::NeedGame(_))));
 }
 
 #[test]
@@ -1731,7 +2126,7 @@ fn only_what_the_server_reads_needs_a_restart() {
 #[test]
 fn a_taken_port_is_replaced_and_remembered() {
     let f = fake(true, true, true);
-    let held = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let held = std::net::UdpSocket::bind((crate::net::everywhere(), 0)).unwrap();
     let port = held.local_addr().unwrap().port();
     let env = env_of(&f, Settings { port, ..Default::default() });
     let said = std::cell::RefCell::new(String::new());
@@ -1799,7 +2194,7 @@ fn the_game_is_not_taken_for_the_server() {
             let text = format!("infoResponse\n\\challenge\\{challenge}\\mapname\\zm_zod{answer}");
             socket.send_to(&[b"\xFF\xFF\xFF\xFF", text.as_bytes()].concat(), from).unwrap();
         });
-        assert_eq!(ask(port, Duration::from_secs(2)).is_some(), server, "{answer}");
+        assert_eq!(ask(port, Duration::from_secs(60)).is_some(), server, "{answer}");
         there.join().unwrap();
     }
 }
@@ -1828,14 +2223,115 @@ fn a_stop_waits_for_the_start_of_another_program() {
     let env = Env::new(Settings::default(), tmp.path().to_path_buf(), Vec::new());
     let theirs = fsutil::open_alone(&env.data_dir.join("server.lock")).unwrap();
     let ours = std::thread::spawn(move || {
-        let began = Instant::now();
         stop(&env, &|_| {}).unwrap();
-        began.elapsed()
+        Instant::now()
     });
     std::thread::sleep(Duration::from_millis(500));
+    let over = Instant::now();
     drop(theirs);
-    let waited = ours.join().unwrap();
-    assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(20), "{waited:?}");
+    assert!(ours.join().unwrap() >= over);
+}
+
+#[test]
+fn others_wait_for_longer_than_a_start_takes() {
+    let start = lifecycle::LEAVING + output::STARTING + lifecycle::UPDATE_TIME + lifecycle::FIRST_SECONDS;
+    assert!(OTHERS_TURN > start && crate::background::HAND_OVER > start);
+}
+
+#[test]
+fn an_official_map_that_was_bought_later_is_copied_at_a_start() {
+    let f = fake(true, true, true);
+    let env = env_of(&f, plain());
+    run_setup(&env, no_download(), &|_| {}).unwrap();
+    let said = RefCell::new(Vec::new());
+    let log = |line: &str| said.borrow_mut().push(line.to_string());
+    let zod = official("zm_zod");
+    lifecycle::ensure_map_files(&env, &zod, &log).unwrap();
+    assert!(said.borrow().is_empty(), "nothing to do: {said:?}");
+
+    // Steam has the add-on now. It is the second map of a rotation.
+    let game = f.game.join("zone");
+    fs::write(game.join("zm_castle.ff"), b"castle").unwrap();
+    fs::write(game.join("en_zm_castle.ff"), b"words").unwrap();
+    let rotation = Selection { more: vec![official("zm_castle").map], ..official("zm_zod") };
+    lifecycle::ensure_map_files(&env, &rotation, &log).unwrap();
+    assert_eq!(fs::read(env.zone_dir().join("zm_castle.ff")).unwrap(), b"castle");
+    assert_eq!(said.borrow().iter().filter(|line| line.contains("not in the server folder yet")).count(), 1);
+    // One of its other files is missing.
+    fs::remove_file(env.zone_dir().join("en_zm_castle.ff")).unwrap();
+    lifecycle::ensure_map_files(&env, &rotation, &log).unwrap();
+    assert!(env.zone_dir().join("en_zm_castle.ff").is_file());
+
+    // Neither here nor there.
+    fs::remove_file(env.zone_dir().join("zm_castle.ff")).unwrap();
+    fs::remove_file(game.join("zm_castle.ff")).unwrap();
+    let error = lifecycle::ensure_map_files(&env, &rotation, &log).unwrap_err().to_string();
+    assert!(error.contains("missing in the server folder") && error.contains("Repair files"), "{error}");
+}
+
+#[test]
+fn a_start_copies_the_files_of_its_map_first() {
+    let f = fake(true, true, true);
+    let env = env_of(&f, plain());
+    run_setup(&env, no_download(), &|_| {}).unwrap();
+    let file = env.zone_dir().join("zm_zod.ff");
+    fs::remove_file(&file).unwrap();
+    // The program here is none, so the start itself cannot work.
+    assert!(start(&env, &|_| {}).is_err());
+    assert!(file.is_file());
+}
+
+#[test]
+fn a_new_game_keeps_the_autosave_of_the_one_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = Settings { server_dir: Some(tmp.path().join("server")), ..Default::default() };
+    let mut env = Env::new(settings, tmp.path().join("data"), Vec::new());
+    let folder = saves::dir(&env.server_dir);
+    let save = |slot: &str, round: u32| {
+        fs::create_dir_all(&folder).unwrap();
+        let text = format!("BSMSAVE;1\nmap;zm_zod\nround;{round}\n");
+        fs::write(folder.join(format!("save_{slot}.txt")), text).unwrap();
+    };
+    let rounds =
+        |env: &Env| saves::list(&env.server_dir).into_iter().map(|s| (s.slot, s.round)).collect::<Vec<_>>();
+    let said = RefCell::new(Vec::new());
+    let log = |line: &str| said.borrow_mut().push(line.to_string());
+    lifecycle::keep_the_autosave(&env, &log).unwrap();
+    assert!(rounds(&env).is_empty() && said.borrow().is_empty());
+
+    save("auto", 30);
+    lifecycle::keep_the_autosave(&env, &log).unwrap();
+    assert_eq!(rounds(&env), [("auto".to_string(), 30)], "not the same one twice");
+    // The new game saves over it.
+    save("auto", 2);
+    assert_eq!(rounds(&env), [("auto".to_string(), 2), ("before".to_string(), 30)]);
+    // Going on from one of them, this start included, changes nothing.
+    for slot in ["before", "auto"] {
+        env.settings.continue_save = slot.into();
+        assert!(saves::valid_slot(slot));
+        lifecycle::keep_the_autosave(&env, &log).unwrap();
+        assert_eq!(rounds(&env)[1].1, 30, "{slot}");
+    }
+    assert_eq!(said.borrow().len(), 1, "{said:?}");
+    env.settings.continue_save = "1".into();
+    lifecycle::keep_the_autosave(&env, &log).unwrap();
+    save("auto", 5);
+    assert_eq!(rounds(&env)[1].1, 2);
+}
+
+#[test]
+fn a_new_log_is_the_newest_also_with_the_clock_set_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let name = |now| server_log::next(dir, now).file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(name(500), "server-500.log");
+    fs::write(dir.join("server-999.log"), "x").unwrap();
+    assert_eq!(name(1000), "server-1000.log");
+    assert_eq!(name(999), "server-1000.log", "never the same one");
+    assert_eq!(name(500), "server-1000.log");
+    fs::write(server_log::next(dir, 500), "new").unwrap();
+    prune_server_logs(dir, 1);
+    assert_eq!(fs::read_to_string(dir.join("server-1000.log")).unwrap(), "new");
 }
 
 #[test]

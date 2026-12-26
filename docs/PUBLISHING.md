@@ -1,46 +1,67 @@
-# Publishing to GitHub
+# Publishing a release
 
-## Source repository
+For [kops-1/boiii-server-maker](https://github.com/kops-1/boiii-server-maker). The examples use `1.0.0`; put the new version everywhere.
 
-1. Create an empty GitHub repository with your chosen name. Leave GitHub's initial README, license, and `.gitignore` options unchecked.
-2. From this project's root, initialize Git and inspect the files before committing:
+## Once, in the settings of the repository
+
+- **Settings > Advanced Security > Private vulnerability reporting:** switch it on. [SECURITY.md](../SECURITY.md) and the issue page send people there.
+- **Settings > General > Social preview:** `assets/branding/social-preview.png`.
+
+## 1. Rehearse
+
+1. Merge everything for the release into `main`. **Windows CI** and **Dependencies** must be green.
+2. **Actions > Release draft > Run workflow**, on `main`. It builds the installer and the portable zip, installs, updates from 0.51.0 and removes them, and checks the dependencies. It creates no release. The files are under **Artifacts** of the run (`packages`).
+3. Try these files on a real PC, with a real server: see [testing notes](TESTING.md). Write down there what was tried, on which Windows and BOIII, and what was not.
+
+## 2. Raise the version
+
+1. In `Cargo.toml`: `version = "1.0.0"` under `[workspace.package]`. Run `cargo check --workspace`, which updates `Cargo.lock`.
+2. In `README.md`: `**Version:** 1.0.0`.
+3. In `CHANGELOG.md`: a section `## 1.0.0`, made from "Unreleased".
+4. Commit, push to `main`, and wait for **Windows CI**.
+
+## 3. Tag
+
+```powershell
+git switch main
+git pull
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The **Release draft** workflow stops if the tag, `Cargo.toml`, `README.md` and `CHANGELOG.md` do not name the same version. Then it runs all checks again, and prepares a draft with exactly the files that passed: the installer, the portable zip and `SHA256SUMS.txt`. It also records at GitHub where they were built.
+
+If it fails, nothing is public. Repair it on `main`, and move the tag: `git tag -f v1.0.0`, `git push -f origin v1.0.0`. Never move the tag of a release that is public; raise the version instead.
+
+## 4. Look at the draft
+
+1. Download the files from the draft and check them:
 
    ```powershell
-   git init -b main
-   git add .
-   git status --short
-   git diff --cached --stat
+   Get-FileHash .\BoiiiServerMakerSetup.exe, .\BoiiiServerMaker-portable.zip
+   Get-Content .\SHA256SUMS.txt
+   gh attestation verify .\BoiiiServerMakerSetup.exe --repo kops-1/boiii-server-maker
+   gh attestation verify .\BoiiiServerMaker-portable.zip --repo kops-1/boiii-server-maker
    ```
 
-   Include `.cargo`, `.github`, `crates`, `docs`, `installer`, `xtask`, both Cargo files, and root documentation/configuration files. Keep `target`, `dist`, local runtime data, and credentials out of the commit. `.gitignore` applies to Git; it does not filter files dragged into GitHub's browser uploader.
+2. Install them once more on a real PC. The build machine has no graphics card, so it does not prove that the main window opens.
+3. Write the notes: what is new, the known limits, and what was not tried in a real game. Do not promise what [testing notes](TESTING.md) do not show, such as public play on mobile data.
+4. For the first release after 0.51.0, the notes must say: **0.51.0 does not look for new versions. Whoever has it has to download this one by hand.** Tell people where they got 0.51.0, too.
 
-3. Commit and push using the repository URL GitHub provides:
+## 5. Publish
 
-   ```powershell
-   git commit -m "Initial public release"
-   git remote add origin https://github.com/YOUR-USERNAME/YOUR-REPOSITORY.git
-   git push -u origin main
-   ```
+Press **Publish release**, with **Set as the latest release** on and **Set as a pre-release** off. The app asks GitHub for `/releases/latest`. That leaves out drafts and pre-releases, and answers "404 Not Found" if there is nothing else.
 
-4. Confirm the Windows CI workflow passes. Suggested repository description: **Windows desktop app for setting up and managing BOIII Zombies dedicated servers, built with Rust.** Suggested topics: `rust`, `windows`, `boiii`, `black-ops-3`, `zombies`, `dedicated-server`.
-5. Under **Settings > General > Social preview**, upload `assets/branding/social-preview.png` (1280 x 640) so links to the repository show the banner.
+## 6. Check that people hear of it
 
-## Release assets
+```powershell
+(Invoke-RestMethod https://api.github.com/repos/kops-1/boiii-server-maker/releases/latest).tag_name
+```
 
-1. Raise the version in `Cargo.toml`, run `cargo test --workspace --locked` and `cargo xtask package` on Windows, and commit the changed `Cargo.lock`.
-2. Smoke-test the generated installer and installed application. Record which in-game checks were actually performed; see [testing notes](TESTING.md).
-3. Push a tag with the same version:
+It must say `v1.0.0`. The app shows a new version within a day, and `bsm update` at once. Download both files from the public page once more and compare them with `SHA256SUMS.txt`.
 
-   ```powershell
-   git tag v0.51.0
-   git push origin v0.51.0
-   ```
+If the project moves, change `repository` in `Cargo.toml`: the app looks for new versions there. Versions that are out already go on asking the old address.
 
-   The **Release draft** workflow tests and builds everything again and prepares a draft release with the installer, the portable zip and their SHA-256 checksums. It stops if the tag and `Cargo.toml` disagree.
-4. Open the draft on GitHub, describe the changes and known limitations, and press **Publish release**.
+## If something is wrong with a release
 
-Once the release is public, the app tells everybody with an older version about it, within a day. It asks for the newest release of the `repository` in `Cargo.toml`: change that line if the project moves. Drafts and pre-releases are not announced.
-
-To publish by hand instead, create the release yourself and attach the files from `dist` rather than committing them.
-
-Verify the origin and redistribution terms of bundled third-party assets, including the community lobby script, before public distribution. Do not include game files or downloaded BOIII client binaries.
+Do not replace its files: their checksums are known. Publish a version with a higher number. Until it is there, edit the notes, and if the release does harm, mark it as a pre-release. The app then finds the one before it.

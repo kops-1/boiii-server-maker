@@ -1,5 +1,17 @@
 # Testing notes
 
+## Tests of the whole program
+
+`cargo test --workspace` also runs the real `bsm.exe`, in [crates/bsm-app/tests/programs](../crates/bsm-app/tests/programs). In place of BOIII it starts a [stand-in](../crates/bsm-app/examples/boiii_stand_in.rs), and there are stand-ins for the router and the master server. Each test has a data folder, a Steam folder and a BOIII folder of its own, everything listens on 127.0.0.1 only, and all programs end with the test.
+
+They cover: starting, stopping, saved games, crashes and frozen servers with `bsm watch` and its part in the background, giving up, a restart by another program, going public through the router or with a friend code, live commands, players, and the exit codes in [COMPATIBILITY.md](COMPATIBILITY.md).
+
+They cannot show what real BOIII, a real map, Steam, a real router, the Windows Firewall or BOIII's master server do, or whether a friend gets in. The stand-ins only do what BOIII's source code and the notes below say. The window is not part of these tests.
+
+To run only these: `cargo build -p bsm-app --examples`, then `cargo test -p bsm-app --test programs`. Debug builds take `BSM_HURRY=10` for a watching that is ten times as fast, `BSM_PUBLIC_IP` for a made-up public address (`none` for none) and `BSM_LOOPBACK_ONLY=1` to listen on this PC only. `BSM_STAND_IN` tells the stand-in what goes wrong; its first lines list the words.
+
+## Notes from trials
+
 Historical validation recorded before the repository cleanup. These results were reported on one Windows 11 PC; they are not a cross-machine compatibility guarantee or a fresh test run.
 
 **Tested**
@@ -22,7 +34,7 @@ A small program in place of `boiii.exe` and a UPnP router written for the test, 
 - 126 unit tests, including the router requests against stand-in routers for UPnP and NAT-PMP: open, renew, close, a port that belongs to another device, a router that only knows permanent ports, one that refuses, and none at all.
 - `bsm public`: declined, accepted, a second time without a question, and `bsm stop` closing the port.
 - `bsm public` and `bsm stop` with a router that only knows NAT-PMP.
-- A router behind carrier-grade NAT, and no router: the server keeps running, no invite is handed out, the port is closed again and the message says what to do.
+- A router behind carrier-grade NAT, and no router: the server keeps running, the port is closed again and the message says what to do. (Before friend codes: now the friend code takes over, see "Friend code (4G/5G)".)
 - The main window: the question, the public state, starting a killed server again (going on from the autosave the first time), trying again while another program holds the port, and asking the router again.
 - A server that is still there but answers nothing: ended and started again, by the main window and by `bsm watch` (with the limit shortened from 5 minutes to 12 seconds for the trial).
 - Setup ended in the middle of copying a 2 GB file, then run again: the copy was whole. The same with a file that version 0.51.0 left damaged.
@@ -102,6 +114,46 @@ A small program in place of `boiii.exe` and a UPnP router written for the test, 
 - Gobblegums, shields and other equipment are not saved.
 - Other mods and other workshop maps than the ones tried.
 - Clicking through the main window by hand; its pages were inspected in screen captures and its actions run through `--do`.
+
+## One-click public listing on mobile data
+
+### Live host check without PCP
+
+The Windows debug build was launched with `BSM_DISABLE_PCP=1` and **Go public** was clicked with listing on, no tunnel and no manual forwarding. The dedicated server answered a local BOIII protocol 8 query on Shadows of Evil with eight slots, no password and `sv_lanOnly` set to zero. No router mapping was recorded. The UDP and HTTPS public IP observations agreed.
+
+Both configured BOIII master names first returned 113 entries with none at the observed host IP. Both subsequently returned 114 entries including one at that IP on a translated port. Repeated queries from the host to that port timed out. The new entry is consistent with the heartbeat, but shared IPs prevent attribution without a matching server response. The test does not establish the carrier type, visibility in an outside browser or a successful external join. The environment switch only affects the launched process and its children.
+
+### External UDP control
+
+During the same test, a separate UDP socket obtained a consistent mapping from two STUN services. A local loopback datagram arrived. A datagram sent to that socket's public mapping from the same PC timed out. A [STUN filtering test](https://www.rfc-editor.org/rfc/rfc5780.html#section-4.4) using an alternate address and port failed until the PC contacted each endpoint directly. Both alternate replies then arrived. This is evidence of endpoint-dependent filtering on the diagnostic socket. It cannot identify the device enforcing the filter or verify an outside BOIII join.
+
+### Repeatable checks
+
+The PCP and BOIII master tests use loopback UDP stand-ins. They cover a changed external port, lease renewal and deletion, rejection of stale replies, and a master that lists only the external port. The window tests cover stale list results and cancellation of pending Steam installs. These do not demonstrate a real public join.
+
+Loopback tests also check that a shared IP and matching server name with a different server ID cannot establish a listing. A simulated clock checks heartbeat refresh and cancellation. Player status fixtures exclude bots, connecting players, LAN and local friend connections.
+
+Still to test on broadband, 4G and 5G, including confirmed carrier-grade NAT:
+
+1. Use a fresh Windows profile with Steam Zombies installed and no server tool. Press the header's **Go public** once. Record Steam and Windows prompts separately. Check cancellation, then retry and finish the installation.
+2. Record BOIII version, connection type, mapping method, whether the external port changed and the list status. Keep addresses and codes private. No tunnel, VPN, manual forwarding or past invite.
+3. On another network, use a stock BOIII client without a friend entry. Find the live map by name in the Internet list, join and play a round. Record discovery and play separately. Repeat after restart and with two players.
+4. Repeat without PCP, UPnP or NAT-PMP. Check after five minutes idle. Compare **Listed** or **List unverified** with what a second network sees. Check that the Friends page detects a connected public peer. Neither that indicator nor a manual console join establishes how the player found the server.
+5. Close internet access. Verify the lease is gone and advertising stops. A friends-only result does not pass the public test.
+
+## Friend code (4G/5G)
+
+The [public join experiment](research/public-join.md) uses a simulated introduction and a reachable player. A separate regression test checks that observing different external ports no longer cancels a valid registration. Neither test confirms discovery through BOIII’s live Internet list.
+
+Checked on a real 4G/5G line behind carrier-grade NAT, with BOIII 3.1.0 and its real master server, and a stand-in for the router:
+
+- The server signs in and is found by its friend code. A script that does what BOIII's client does (`friendLookup`, `privJoin`, `punch`, `lobbyJoin`) on the same PC is introduced, let in, and gets the game server's answer through the line.
+- 60 of 60 packets came back; the line added no delay that could be measured. A stranger at the same port got no answer.
+- The master server passes on `friendInvite`.
+
+Not checked: a real friend on another network, two networks that are both strict, and more than one player at once.
+
+Without touching the router: `BSM_UPNP_ADDRESS=127.0.0.1:9` stands for a router that does not answer, and `BSM_MASTER_ADDRESS=address:20810` names the master server (or a stand-in).
 
 ## Graphics and In-game tabs
 

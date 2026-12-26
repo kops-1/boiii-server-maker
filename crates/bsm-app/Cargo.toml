@@ -2,6 +2,7 @@
 name = "bsm-app"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 build = "build.rs"
 
@@ -39,6 +40,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
 ] }
+
+[dev-dependencies]
+tempfile = "3"
+# The programs that a test starts end with it (job objects).
+windows-sys = { version = "0.59", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [build-dependencies]
 embed-manifest = "1.4"
